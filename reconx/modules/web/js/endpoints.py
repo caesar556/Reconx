@@ -1,0 +1,491 @@
+"""Endpoint extraction and merging from JavaScript source.
+
+Pattern-based static analysis: values built from runtime expressions are
+marked unresolved (``${id}`` / ``EXPR``) and never presented as
+confirmed URLs.  Nothing extracted here is requested.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Iterable, Optional
+from urllib.parse import urlsplit
+
+from reconx.modules.web.js.text import snippet
+from reconx.modules.web.urls import (
+    classify_path_tags,
+    is_javascript_url,
+    is_static_asset,
+    normalize_url,
+    path_pattern,
+)
+
+_STRING = re.compile(r"""(["'`])([^"'`\\\n]{1,2048})\1""")
+_TEMPLATE_PARAM = re.compile(r"\$\{([^}]{1,80})\}")
+_VERSIONED = re.compile(r"/v\d+(?:/|$)", re.IGNORECASE)
+_API_SEGMENT = re.compile(
+    r"/(?:api|rest|graphql|gql|rpc|ajax|services?|v\d+)(?:/|$)",
+    re.IGNORECASE,
+)
+_API_EXTENSION = re.compile(
+    r"\.(?:json|php|aspx?|jsp|do|cgi|action)$", re.IGNORECASE
+)
+_CONCAT_AFTER = re.compile(r"^\s*\+")
+_METHOD_CONTEXT = re.compile(
+    r"""\b(?:method|type)\s*[:=]\s*["']"""
+    r"""(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']""",
+    re.IGNORECASE,
+)
+
+NAMESPACE_HOSTS = {
+    "www.w3.org", "w3.org", "schema.org", "json-schema.org",
+    "ns.adobe.com", "purl.org", "xmlns.com", "ogp.me",
+}
+
+_CALL_PATTERNS = (
+    {
+        "regex": re.compile(
+            r"""\bfetch\s*\(\s*(["'`])([^"'`\n]{1,1024})\1"""
+        ),
+        "kind": "rest", "method_group": None, "value_group": 2,
+        "confidence": "high", "default_method": "GET",
+        "method_after": True,
+    },
+    {
+        "regex": re.compile(
+            r"""\baxios\s*\.\s*(get|post|put|patch|delete|head|options)"""
+            r"""\s*\(\s*(["'`])([^"'`\n]{1,1024})\2""",
+            re.IGNORECASE,
+        ),
+        "kind": "rest", "method_group": 1, "value_group": 3,
+        "confidence": "high",
+    },
+    {
+        "regex": re.compile(
+            r"""\.open\s*\(\s*(["'])([A-Za-z]+)\1\s*,"""
+            r"""\s*(["'`])([^"'`\n]{1,1024})\3""",
+        ),
+        "kind": "rest", "method_group": 2, "value_group": 4,
+        "confidence": "high",
+    },
+    {
+        "regex": re.compile(
+            r"""\b(?:jQuery|\$)\.(get|post|getJSON|getScript|ajax)"""
+            r"""\s*\(\s*(["'`])([^"'`\n]{1,1024})\2""",
+            re.IGNORECASE,
+        ),
+        "kind": "rest", "method_group": 1, "value_group": 3,
+        "confidence": "high",
+    },
+    {
+        "regex": re.compile(
+            r"""\bnavigator\s*\.\s*sendBeacon\s*\(\s*(["'`])"""
+            r"""([^"'`\n]{1,1024})\1"""
+        ),
+        "kind": "rest", "method_group": None, "value_group": 2,
+        "confidence": "high", "default_method": "POST",
+    },
+    {
+        "regex": re.compile(
+            r"""\bnew\s+(?:WebSocket|EventSource)\s*\(\s*(["'`])"""
+            r"""([^"'`\n]{1,1024})\1"""
+        ),
+        "kind": "websocket", "method_group": None, "value_group": 2,
+        "confidence": "high",
+    },
+)
+
+_CONFIG_PATTERN = re.compile(
+    r"""(?P<key>base[_-]?url|api[_-]?(?:url|base|endpoint|path)|"""
+    r"""endpoint|url|uri|path|host)\s*[:=]\s*"""
+    r"""(?P<quote>["'`])(?P<value>[^"'`\n]{1,1024})(?P=quote)""",
+    re.IGNORECASE,
+)
+
+
+def _method_near(text: str, start: int, end: Optional[int] = None,
+                 window: int = 220) -> Optional[str]:
+    """Find an explicit ``method: "X"`` in the call or just before it."""
+    if end is not None:
+        after = text[end:end + window]
+        matches = _METHOD_CONTEXT.findall(after)
+        if matches:
+            return matches[0].upper()
+    context = text[max(0, start - window):start]
+    matches = _METHOD_CONTEXT.findall(context)
+    return matches[-1].upper() if matches else None
+
+
+def _is_dynamic(value: str, text: str, end: int) -> tuple[bool, list[str]]:
+    parameters = []
+    dynamic = False
+    if "${" in value:
+        dynamic = True
+        parameters.extend(
+            name.strip() for name in _TEMPLATE_PARAM.findall(value)
+        )
+    if "EXPR" in value or "{{" in value:
+        dynamic = True
+    if _CONCAT_AFTER.match(text[end:end + 20]):
+        dynamic = True
+    return dynamic, parameters
+
+
+def _api_like(path: str) -> bool:
+    lowered = path.lower()
+    return bool(
+        _API_SEGMENT.search(lowered)
+        or _API_EXTENSION.search(lowered)
+        or "graphql" in lowered
+        or lowered.endswith((".json", ".xml"))
+    )
+
+
+def _looks_like_endpoint(value: str) -> bool:
+    if not value or len(value) > 1024:
+        return False
+    if any(char in value for char in (" ", "\t", "\n", "<", ">", "'", '"')):
+        return False
+    if value.startswith("//"):
+        value = "https:" + value
+    lowered = value.lower()
+    if lowered.startswith(("http://", "https://", "ws://", "wss://")):
+        normalized = normalize_url(value)
+        if normalized is None:
+            return False
+        host = urlsplit(normalized).hostname or ""
+        if host.lower() in NAMESPACE_HOSTS:
+            return False
+        return not (
+            is_static_asset(normalized) or is_javascript_url(normalized)
+        )
+    if not value.startswith("/"):
+        return False
+    if value in ("/", "/.", "/.."):
+        return False
+    if is_static_asset(value) or is_javascript_url(value):
+        return False
+    return True
+
+
+def _endpoint_key(value: str) -> str:
+    candidate = value
+    if candidate.startswith("//"):
+        candidate = "https:" + candidate
+    lowered = candidate.lower()
+    if lowered.startswith(("http://", "https://", "ws://", "wss://")):
+        normalized = normalize_url(candidate)
+        if normalized is None:
+            return candidate
+        parsed = urlsplit(normalized)
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
+    path = candidate.split("?", 1)[0].split("#", 1)[0]
+    if not path.startswith("/"):
+        path = "/" + path
+    return path.rstrip("/") or "/"
+
+
+def _kind_rank(kind: str) -> int:
+    return {
+        "path": 0, "absolute": 1, "rest": 2, "graphql": 3,
+        "websocket": 4,
+    }.get(kind, 0)
+
+
+def _classify_kind(value: str, base_kind: str) -> str:
+    lowered = value.lower()
+    if lowered.startswith(("ws://", "wss://")) or base_kind == "websocket":
+        return "websocket"
+    if "graphql" in lowered or "/gql" in lowered:
+        return "graphql"
+    if base_kind in ("rest", "absolute"):
+        return base_kind
+    if lowered.startswith(("http://", "https://", "//")):
+        return "absolute"
+    if _API_SEGMENT.search(lowered):
+        return "rest"
+    return "path"
+
+
+def _merge_occurrence(
+    store: dict[str, dict[str, Any]],
+    value: str,
+    *,
+    base_kind: str,
+    method: Optional[str],
+    confidence: str,
+    context: str,
+    dynamic: bool,
+    parameters: Iterable[str],
+    source_file: Optional[str],
+    source_url: Optional[str],
+    scope: Any = None,
+) -> None:
+    key = _endpoint_key(value)
+    kind = _classify_kind(value, base_kind)
+    absolute_like = (
+        kind in ("absolute", "websocket")
+        or value.startswith("//")
+        or value.lower().startswith(("http://", "https://", "ws://", "wss://"))
+    )
+    if absolute_like:
+        normalized = normalize_url(
+            value if not value.startswith("//") else "https:" + value
+        )
+        url = normalized or value
+        parsed = urlsplit(url)
+        path = parsed.path or "/"
+    else:
+        url = None
+        path = value.split("?", 1)[0]
+    if not path:
+        path = "/"
+    occurrence = {
+        "source_file": source_file,
+        "source_url": source_url,
+        "discovery_method": "js_static",
+        "confidence": confidence,
+        "context": context,
+        "method": method,
+    }
+    existing = store.get(key)
+    if existing is None:
+        existing = {
+            "value": value[:1024],
+            "path": path,
+            "url": url,
+            "key": key,
+            "kind": kind,
+            "methods": [method] if method else [],
+            "confidence": confidence,
+            "resolved": not dynamic,
+            "dynamic": dynamic,
+            "parameters": sorted(set(parameters)),
+            "tags": sorted(set(classify_path_tags(path))),
+            "pattern": path_pattern(path),
+            "versioned": bool(_VERSIONED.search(path)),
+            "occurrences": [occurrence],
+            "source_file": source_file,
+            "source_url": source_url,
+        }
+        if scope is not None and url:
+            existing["in_scope"] = bool(scope.validate_url(url))
+        store[key] = existing
+        return
+
+    if method and method not in existing["methods"]:
+        existing["methods"].append(method)
+    existing["occurrences"].append(occurrence)
+    existing["parameters"] = sorted(
+        set(existing["parameters"]) | set(parameters)
+    )
+    rank = {"low": 0, "medium": 1, "high": 2}
+    if rank.get(confidence, 0) > rank.get(existing["confidence"], 0):
+        existing["confidence"] = confidence
+    if _kind_rank(kind) > _kind_rank(existing["kind"]):
+        existing["kind"] = kind
+    existing["dynamic"] = existing["dynamic"] or dynamic
+    existing["resolved"] = not existing["dynamic"]
+    existing["versioned"] = existing["versioned"] or bool(
+        _VERSIONED.search(path)
+    )
+
+
+def extract_endpoints(
+    text: str,
+    source_file: Optional[str] = None,
+    source_url: Optional[str] = None,
+    *,
+    scope: Any = None,
+) -> list[dict[str, Any]]:
+    """Extract API endpoints from JavaScript source text."""
+    if not text:
+        return []
+    store: dict[str, dict[str, Any]] = {}
+
+    for pattern in _CALL_PATTERNS:
+        for match in pattern["regex"].finditer(text):
+            groups = match.groups()
+            value_index = pattern["value_group"] - 1
+            if value_index >= len(groups):
+                continue
+            value = groups[value_index]
+            method = None
+            if pattern["method_group"]:
+                method = groups[pattern["method_group"] - 1].upper()
+                if method == "GETJSON":
+                    method = "GET"
+            else:
+                if pattern.get("method_after"):
+                    method = _method_near(
+                        text, match.start(), match.end()
+                    )
+                if method is None:
+                    method = pattern.get("default_method")
+            if not _looks_like_endpoint(value):
+                continue
+            dynamic, parameters = _is_dynamic(value, text, match.end())
+            _merge_occurrence(
+                store, value,
+                base_kind=pattern["kind"],
+                method=method,
+                confidence=pattern["confidence"],
+                context=snippet(text, match.start(), match.end()),
+                dynamic=dynamic,
+                parameters=parameters,
+                source_file=source_file,
+                source_url=source_url,
+                scope=scope,
+            )
+
+    for match in _CONFIG_PATTERN.finditer(text):
+        key = match.group("key").lower()
+        value = match.group("value")
+        if key == "host" and re.match(
+            r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d{1,5})?$", value
+        ):
+            value = "https://" + value
+        if not _looks_like_endpoint(value):
+            continue
+        is_base = any(token in key for token in ("base", "api", "endpoint"))
+        method = _method_near(text, match.start())
+        if not is_base and not _api_like(value) and not method:
+            continue
+        dynamic, parameters = _is_dynamic(value, text, match.end())
+        _merge_occurrence(
+            store, value,
+            base_kind="path",
+            method=method,
+            confidence="medium" if is_base else "low",
+            context=snippet(text, match.start(), match.end()),
+            dynamic=dynamic,
+            parameters=parameters,
+            source_file=source_file,
+            source_url=source_url,
+            scope=scope,
+        )
+
+    for match in _STRING.finditer(text):
+        value = match.group(2)
+        if not _looks_like_endpoint(value):
+            continue
+        method = _method_near(text, match.start())
+        if not _api_like(value) and not method:
+            continue
+        dynamic, parameters = _is_dynamic(value, text, match.end())
+        _merge_occurrence(
+            store, value,
+            base_kind="path",
+            method=method,
+            confidence="medium" if _api_like(value) else "low",
+            context=snippet(text, match.start(), match.end()),
+            dynamic=dynamic,
+            parameters=parameters,
+            source_file=source_file,
+            source_url=source_url,
+            scope=scope,
+        )
+
+    endpoints = list(store.values())
+    endpoints.sort(key=lambda item: (
+        {"high": 0, "medium": 1, "low": 2}.get(item["confidence"], 3),
+        item["path"],
+    ))
+    return endpoints
+
+
+def merge_endpoint_observations(
+    observations: Iterable[dict[str, Any]],
+    *,
+    scope: Any = None,
+) -> list[dict[str, Any]]:
+    """Build endpoint records from normalized observations.
+
+    Used by external extractors (jsluice) so their output shares the
+    exact schema produced by :func:`extract_endpoints`.
+    """
+    store: dict[str, dict[str, Any]] = {}
+    for observation in observations or []:
+        value = observation.get("value")
+        if not value or not _looks_like_endpoint(value):
+            continue
+        _merge_occurrence(
+            store,
+            value,
+            base_kind=observation.get("base_kind") or "path",
+            method=observation.get("method"),
+            confidence=observation.get("confidence") or "medium",
+            context=observation.get("context") or "",
+            dynamic=bool(observation.get("dynamic")),
+            parameters=observation.get("parameters") or [],
+            source_file=observation.get("source_file"),
+            source_url=observation.get("source_url"),
+            scope=scope,
+        )
+    endpoints = list(store.values())
+    endpoints.sort(key=lambda item: (
+        {"high": 0, "medium": 1, "low": 2}.get(item["confidence"], 3),
+        item["path"],
+    ))
+    return endpoints
+
+
+def merge_endpoint_sets(
+    groups: Iterable[Iterable[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Merge endpoint lists produced for different JavaScript files."""
+    merged: dict[str, dict[str, Any]] = {}
+    rank = {"low": 0, "medium": 1, "high": 2}
+    for group in groups or []:
+        for endpoint in group or []:
+            key = endpoint.get("key") or endpoint.get("path")
+            if not key:
+                continue
+            existing = merged.get(key)
+            if existing is None:
+                copy = dict(endpoint)
+                copy["occurrences"] = list(endpoint.get("occurrences") or [])
+                merged[key] = copy
+                continue
+            for occurrence in endpoint.get("occurrences") or []:
+                signature = (
+                    occurrence.get("source_file"),
+                    occurrence.get("source_url"),
+                    occurrence.get("context"),
+                )
+                if all((
+                    (item.get("source_file"), item.get("source_url"),
+                     item.get("context")) != signature
+                ) for item in existing["occurrences"]):
+                    existing["occurrences"].append(occurrence)
+            existing["methods"] = sorted(
+                set(existing.get("methods") or [])
+                | set(endpoint.get("methods") or [])
+            )
+            existing["parameters"] = sorted(
+                set(existing.get("parameters") or [])
+                | set(endpoint.get("parameters") or [])
+            )
+            existing["tags"] = sorted(
+                set(existing.get("tags") or [])
+                | set(endpoint.get("tags") or [])
+            )
+            if rank.get(endpoint.get("confidence"), 0) > \
+                    rank.get(existing.get("confidence"), 0):
+                existing["confidence"] = endpoint.get("confidence")
+            if _kind_rank(endpoint.get("kind", "")) > \
+                    _kind_rank(existing.get("kind", "")):
+                existing["kind"] = endpoint.get("kind")
+            existing["dynamic"] = bool(
+                existing.get("dynamic") or endpoint.get("dynamic")
+            )
+            existing["resolved"] = not existing["dynamic"]
+            existing["versioned"] = bool(
+                existing.get("versioned") or endpoint.get("versioned")
+            )
+    result = list(merged.values())
+    result.sort(key=lambda item: (
+        {"high": 0, "medium": 1, "low": 2}.get(item["confidence"], 3),
+        item["path"],
+    ))
+    return result

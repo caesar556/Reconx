@@ -18,6 +18,7 @@ class OutputManager:
             dns/          dns_records.json, apex_records.json, ... (dns_analysis)
             http/         live_hosts.txt, httpx.json, interesting_hosts.txt,
                           interesting_hosts.json, cert_sans.txt, cert_sans.json
+            web/          web_report.json, web_report.md (optional --web phase)
             host_intelligence.json, run_summary.json
     """
 
@@ -29,6 +30,7 @@ class OutputManager:
         self.subdomains_dir = self.base_dir / "subdomains"
         self.dns_dir = self.base_dir / "dns"
         self.http_dir = self.base_dir / "http"
+        self.web_dir = self.base_dir / "web"
 
         self.subfinder_output = self.subdomains_dir / "subfinder.txt"
         self.assetfinder_output = self.subdomains_dir / "assetfinder.txt"
@@ -53,6 +55,7 @@ class OutputManager:
         self.subdomains_dir.mkdir(parents=True, exist_ok=True)
         self.dns_dir.mkdir(parents=True, exist_ok=True)
         self.http_dir.mkdir(parents=True, exist_ok=True)
+        self.web_dir.mkdir(parents=True, exist_ok=True)
 
     def write_text(self, path, content):
         path = Path(path)

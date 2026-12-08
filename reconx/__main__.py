@@ -15,6 +15,12 @@ from rich.progress import (
 )
 
 from reconx.utils.validator import validate_target
+from reconx.config import (
+    WEB_DEFAULT_DEPTH,
+    WEB_DEFAULT_MAX_JS_FILES,
+    WEB_DEFAULT_MAX_PAGES,
+    WEB_DEFAULT_MAX_REQUESTS,
+)
 from reconx.utils.output_manager import OutputManager
 from reconx.utils.execution_status import ModuleExecutionTracker
 from reconx.utils.intelligence import (
@@ -100,6 +106,28 @@ def _read_cert_san_records(output, domain, http_status) -> list[dict[str, Any]]:
     return []
 
 
+_WEB_STAGE_LABELS = {
+    "robots": "robots.txt",
+    "sitemaps": "Sitemaps",
+    "security_txt": "security.txt",
+    "crawl": "Crawl",
+    "js_collection": "JS collection",
+    "js_analysis": "JS analysis",
+    "correlation": "Correlation",
+    "reporting": "Reports",
+}
+
+
+def _web_seed_urls(live_hosts: list[str]) -> list[str]:
+    """Strip httpx's `` [status]`` suffix so seeds are real URLs."""
+    seeds: list[str] = []
+    for entry in live_hosts:
+        url = str(entry).rsplit(" [", 1)[0].strip()
+        if url and url not in seeds:
+            seeds.append(url)
+    return seeds
+
+
 def main():
     # API Mode is a separate subcommand: `reconx api <base-url>`.
     # Dispatch before the domain parser so the existing
@@ -110,6 +138,13 @@ def main():
         from reconx.modules.api.cli import run_api_cli
 
         raise SystemExit(run_api_cli(sys.argv[2:]))
+
+    # Web Asset Discovery is also a separate subcommand:
+    # `reconx web <domain|url>`.
+    if len(sys.argv) > 1 and sys.argv[1] == "web":
+        from reconx.modules.web.cli import run_web_cli
+
+        raise SystemExit(run_web_cli(sys.argv[2:]))
 
     parser = argparse.ArgumentParser(
         prog="reconx",
@@ -148,6 +183,46 @@ def main():
         help="Skip active takeover verification (DNS analysis still runs)"
     )
 
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="Run Web Asset Discovery (robots, sitemaps, security.txt, "
+             "crawl, JavaScript mining) after HTTP probing"
+    )
+
+    parser.add_argument(
+        "--web-max-requests", type=int, default=WEB_DEFAULT_MAX_REQUESTS,
+        help="Web phase request budget "
+             f"(default: {WEB_DEFAULT_MAX_REQUESTS})"
+    )
+
+    parser.add_argument(
+        "--web-depth", type=int, default=WEB_DEFAULT_DEPTH,
+        help=f"Web crawl depth (default: {WEB_DEFAULT_DEPTH})"
+    )
+
+    parser.add_argument(
+        "--web-max-pages", type=int, default=WEB_DEFAULT_MAX_PAGES,
+        help="Maximum pages in the web phase "
+             f"(default: {WEB_DEFAULT_MAX_PAGES})"
+    )
+
+    parser.add_argument(
+        "--web-max-js-files", type=int, default=WEB_DEFAULT_MAX_JS_FILES,
+        help="Maximum JavaScript files in the web phase "
+             f"(default: {WEB_DEFAULT_MAX_JS_FILES})"
+    )
+
+    parser.add_argument(
+        "--web-no-katana", action="store_true",
+        help="Disable Katana enrichment in the web phase"
+    )
+
+    parser.add_argument(
+        "--web-no-jsluice", action="store_true",
+        help="Disable jsluice enrichment in the web phase"
+    )
+
     args = parser.parse_args()
     domain = args.domain.strip().lower()
 
@@ -162,6 +237,8 @@ def main():
     console.print("=" * 50)
     console.print(f"[bold]Target:[/bold] {domain}")
     console.print(f"[bold]Output:[/bold] {output.base_dir}\n")
+
+    web_report = None
 
     with Progress(
         SpinnerColumn(),
@@ -216,6 +293,13 @@ def main():
             "[yellow]HTTPx: Waiting",
             total=None
         )
+
+        web_task = None
+        if args.web:
+            web_task = progress.add_task(
+                "[yellow]Web: Waiting",
+                total=None
+            )
 
         def update_status(tool, state):
             task_map = {
@@ -375,6 +459,79 @@ def main():
                 description="[green]✓ HTTPx: Completed"
             )
 
+        # Phase 4 (optional): Web Asset Discovery
+        if args.web:
+            from reconx.modules.web.orchestrator import run_web_discovery
+
+            def web_progress(event):
+                stage = str(event.get("stage") or "")
+                label = _WEB_STAGE_LABELS.get(
+                    stage, stage.replace("_", " ").title() or "Web"
+                )
+                kind = event.get("event")
+                if kind == "stage_start":
+                    progress.update(
+                        web_task,
+                        description=f"[cyan]Web: {label}"
+                    )
+                elif kind == "progress":
+                    total = event.get("total") or 0
+                    completed = event.get("completed") or 0
+                    description = f"[cyan]Web: {label}"
+                    if total:
+                        description += f" {completed}/{total}"
+                    progress.update(web_task, description=description)
+                elif kind == "stage_end":
+                    status = str(event.get("status") or "")
+                    if status in ("FAILED", "PARTIAL"):
+                        progress.update(
+                            web_task,
+                            description=f"[yellow]Web: {label} {status}"
+                        )
+
+            progress.update(
+                web_task,
+                description="[cyan]Web: Starting"
+            )
+            try:
+                web_report = run_web_discovery(
+                    domain,
+                    seeds=_web_seed_urls(live_hosts),
+                    max_requests=args.web_max_requests,
+                    depth=args.web_depth,
+                    max_pages=args.web_max_pages,
+                    max_js_files=args.web_max_js_files,
+                    use_katana=not args.web_no_katana,
+                    use_jsluice=not args.web_no_jsluice,
+                    output_dir=output.web_dir,
+                    execution_tracker=execution_tracker,
+                    progress_callback=web_progress,
+                )
+            except Exception as e:
+                if not execution_tracker.has_final_status("web_discovery"):
+                    execution_tracker.fail("web_discovery", e)
+                logger.exception("Web asset discovery failed")
+                console.print(
+                    f"\n[bold red][!] Web discovery failed: {e}[/bold red]"
+                )
+                progress.update(
+                    web_task,
+                    description="[red]✗ Web: Failed"
+                )
+            else:
+                web_status = str(
+                    web_report.get("overall_status") or "COMPLETED"
+                )
+                marker, style = {
+                    "COMPLETED": ("✓", "green"),
+                    "PARTIAL": ("!", "yellow"),
+                    "FAILED": ("✗", "red"),
+                }.get(web_status, ("-", "white"))
+                progress.update(
+                    web_task,
+                    description=f"[{style}]{marker} Web: {web_status}"
+                )
+
     dns_summary = dns_data["summary"] if dns_data else {}
 
     # A FAILED http probe must not resurrect stale httpx.json from a
@@ -473,6 +630,30 @@ def main():
     finished_at = datetime.now(timezone.utc)
     module_statuses = execution_tracker.to_dict()
 
+    web_summary = None
+    if web_report is not None:
+        web_stats = web_report.get("summary") or {}
+        web_summary = {
+            "status": web_report.get("overall_status"),
+            "pages": web_stats.get("pages", 0),
+            "javascript_resources": web_stats.get(
+                "javascript_resources", 0
+            ),
+            "endpoints": web_stats.get("endpoints", 0),
+            "endpoints_high_confidence": web_stats.get(
+                "endpoints_high_confidence", 0
+            ),
+            "endpoints_dynamic": web_stats.get("endpoints_dynamic", 0),
+            "routes": web_stats.get("routes", 0),
+            "secrets": web_stats.get("secrets", 0),
+            "public_identifiers": web_stats.get("public_identifiers", 0),
+            "sitemap_urls": web_stats.get("sitemap_urls", 0),
+            "security_txt_valid": web_stats.get("security_txt_valid", 0),
+            "shared_endpoints": web_stats.get("shared_endpoints", 0),
+            "requests_used": web_report.get("requests_used", 0),
+            "output_dir": str(output.web_dir),
+        }
+
     run_summary = {
         "domain": domain,
         "started_at": started_at.isoformat(),
@@ -502,6 +683,7 @@ def main():
             else None
         ),
         "ssl": ssl_summary,
+        "web": web_summary,
     }
     output.write_json(output.run_summary, run_summary)
 
@@ -523,6 +705,24 @@ def main():
     elif args.skip_dns:
         console.print("[+] DNS: skipped")
     console.print(f"[+] Live hosts: {len(live_hosts)}")
+    if args.web:
+        if web_report is None:
+            console.print("[+] Web discovery: failed")
+        else:
+            web_stats = web_report.get("summary") or {}
+            console.print(
+                f"[+] Web discovery: "
+                f"{web_report.get('overall_status', 'UNKNOWN')} | "
+                f"pages {web_stats.get('pages', 0)} | "
+                f"endpoints {web_stats.get('endpoints', 0)} | "
+                f"routes {web_stats.get('routes', 0)}"
+            )
+            console.print(
+                f"[+] Web secrets (redacted): "
+                f"{web_stats.get('secrets', 0)} | "
+                f"JS resources: {web_stats.get('javascript_resources', 0)}"
+            )
+            console.print(f"[+] Web report: {output.web_dir}")
     if interesting_count:
         console.print(f"[+] Interesting hosts: {interesting_count}")
     if dns_summary.get("wildcard_dns"):

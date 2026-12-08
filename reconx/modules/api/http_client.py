@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -196,6 +197,19 @@ class ApiHttpClient:
         self._sleeper = sleeper
         self._user_agent = user_agent
         self.request_count = 0
+        self._lock = threading.Lock()
+
+    def _reserve_slot(self) -> bool:
+        """Reserve one request slot, or return False when the budget is
+        exhausted.  Subclasses may implement a different pacing policy;
+        the lock keeps concurrent callers honest about the hard cap."""
+        with self._lock:
+            if self.request_count >= self.max_requests:
+                return False
+            if self.request_count > 0 and self.delay:
+                self._sleeper(self.delay)
+            self.request_count += 1
+            return True
 
     @property
     def budget_exhausted(self) -> bool:
@@ -232,14 +246,11 @@ class ApiHttpClient:
 
         current_url = url
         for hop in range(_MAX_REDIRECTS + 1):
-            if self.budget_exhausted:
+            if not self._reserve_slot():
                 result.error = "MAX_REQUESTS_EXCEEDED"
                 result.error_detail = "request budget exhausted"
                 result.final_url = current_url
                 return result
-            if self.request_count > 0 and self.delay:
-                self._sleeper(self.delay)
-            self.request_count += 1
             try:
                 raw = self._transport(method, current_url,
                                       self._headers(headers),

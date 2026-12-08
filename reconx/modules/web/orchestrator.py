@@ -1,0 +1,380 @@
+"""Web Asset Discovery orchestrator.
+
+Pipeline: robots.txt -> sitemaps -> security.txt -> crawl -> JavaScript
+collection/analysis -> correlation -> reports.
+
+Each stage lives in its own module under ``web.discovery``; this file
+only wires them together, computes the overall status and builds the
+report.  Every request goes through ``WebHttpClient``, which enforces
+scope, SSRF rules, redirect validation, safe methods, the request
+budget and size caps.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any, Callable, Iterable, Optional
+
+from reconx.modules.web.discovery.asset_files import (
+    run_robots_stage,
+    run_security_txt_stage,
+    run_sitemaps_stage,
+)
+from reconx.modules.web.discovery.common import (
+    make_emitter,
+    merge_frameworks,
+    track_status,
+    unique_origins,
+    utcnow,
+)
+from reconx.modules.web.discovery.correlation_stage import (
+    run_correlation_stage,
+)
+from reconx.modules.web.discovery.crawl_stage import (
+    javascript_seed_urls,
+    run_crawl_stage,
+)
+from reconx.modules.web.discovery.js_stage import run_javascript_stage
+from reconx.modules.web.discovery.report_payloads import (
+    build_crawl_section,
+    build_javascript_section,
+    build_sitemaps_section,
+    collect_findings,
+)
+from reconx.modules.web.findings import count_by_confidence
+from reconx.modules.web.http import WebHttpClient
+from reconx.modules.web.reporting import build_web_report, write_web_reports
+from reconx.modules.web.scope import WebScope
+from reconx.modules.web.security_txt import summarize_security_txt
+from reconx.modules.web.urls import normalize_url
+
+logger = logging.getLogger(__name__)
+
+MAX_ORIGINS = 10
+
+
+def run_web_discovery(
+    target: str,
+    *,
+    seeds: Optional[Iterable[str]] = None,
+    max_requests: int = 300,
+    timeout: float = 10.0,
+    delay: float = 0.5,
+    max_response_bytes: int = 1_000_000,
+    depth: int = 2,
+    max_pages: int = 100,
+    concurrency: int = 5,
+    max_js_files: int = 80,
+    max_sitemaps: int = 30,
+    allow_subdomains: bool = True,
+    use_katana: bool = True,
+    use_jsluice: bool = True,
+    output_dir: Any = None,
+    report_format: str = "both",
+    verify_tls: bool = True,
+    execution_tracker: Any = None,
+    progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+    transport: Optional[Callable[..., Any]] = None,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Run web asset discovery and return the report dict.
+
+    ``progress_callback`` receives plain dict events; presentation
+    failures never abort the scan.  Raises ``ScopeError`` for an
+    invalid target.  An unreachable site is reported as FAILED/PARTIAL,
+    never as a silent success.
+    """
+    if report_format not in ("json", "markdown", "both"):
+        raise ValueError("report_format must be json, markdown or both")
+    scope = WebScope(target, allow_subdomains=allow_subdomains)
+    emit = make_emitter(progress_callback)
+    started = utcnow()
+    errors: list[dict[str, Any]] = []
+    tracker = execution_tracker
+    if tracker is not None:
+        tracker.start("web_discovery")
+
+    seed_urls, origins = _seed_plan(scope, seeds)
+    client = WebHttpClient(
+        scope,
+        max_requests=max_requests,
+        timeout=timeout,
+        delay=delay,
+        max_response_bytes=max_response_bytes,
+        verify_tls=verify_tls,
+        transport=transport,
+        sleeper=sleeper,
+    )
+
+    robots = run_robots_stage(client, scope, origins, emit)
+    track_status(tracker, "web_robots", robots["status"], robots.get("detail"))
+
+    sitemaps = run_sitemaps_stage(
+        client,
+        origins,
+        robots_sitemaps=(robots.get("summary") or {}).get("sitemaps") or [],
+        max_sitemaps=max_sitemaps,
+        progress_callback=progress_callback,
+        emit=emit,
+        errors=errors,
+    )
+    track_status(tracker, "web_sitemaps", sitemaps["status"],
+                 sitemaps.get("detail"))
+
+    security = run_security_txt_stage(client, origins, emit=emit,
+                                      errors=errors)
+    track_status(tracker, "web_security_txt", security["status"],
+                 security.get("detail"))
+
+    crawl = run_crawl_stage(
+        client, scope, seed_urls,
+        depth=depth,
+        max_pages=max_pages,
+        concurrency=concurrency,
+        timeout=timeout,
+        use_katana=use_katana,
+        emit=emit,
+        errors=errors,
+    )
+    track_status(tracker, "web_crawl", crawl["status"], crawl.get("detail"))
+    crawl_result = crawl["result"]
+    pages = crawl_result.get("pages") or []
+
+    sitemap_entries = (
+        (sitemaps.get("result") or {}).get("analysis") or {}
+    ).get("entries") or []
+    extra_js = javascript_seed_urls(crawl_result, sitemap_entries)
+    javascript = run_javascript_stage(
+        client, scope, pages, extra_js,
+        max_js_files=max_js_files,
+        concurrency=concurrency,
+        use_jsluice=use_jsluice,
+        progress_callback=progress_callback,
+        emit=emit,
+        errors=errors,
+    )
+    track_status(tracker, "web_javascript", javascript["status"],
+                 javascript.get("detail"))
+
+    page_frameworks: dict[str, Any] = {"names": [], "evidence": {}}
+    for page in pages:
+        page_frameworks = merge_frameworks(
+            page_frameworks, (page.get("assets") or {}).get("frameworks") or {}
+        )
+    frameworks = merge_frameworks(page_frameworks,
+                                  javascript.get("frameworks") or {})
+
+    correlation = run_correlation_stage(
+        pages,
+        javascript.get("collection", {}).get("resources") or [],
+        javascript.get("endpoints") or [],
+        javascript.get("routes") or [],
+        javascript.get("secret_findings") or [],
+        emit=emit,
+        errors=errors,
+    )
+    track_status(tracker, "web_correlation", correlation["status"],
+                 correlation.get("detail"))
+
+    findings, findings_truncated = collect_findings(
+        robots_results=robots.get("results") or [],
+        sitemap_result=sitemaps.get("result") or {},
+        security_files=(security.get("result") or {}).get("files") or [],
+        secret_findings=javascript.get("secret_findings") or [],
+        endpoints=javascript.get("endpoints") or [],
+        routes=javascript.get("routes") or [],
+    )
+
+    statuses = {
+        "robots": robots["status"],
+        "sitemaps": sitemaps["status"],
+        "security_txt": security["status"],
+        "crawl": crawl["status"],
+        "javascript": javascript["status"],
+        "correlation": correlation["status"],
+    }
+    overall = _overall_status(
+        statuses, bool(javascript.get("endpoints")),
+        bool(pages),
+    )
+    finished = utcnow()
+    summary = _summary(
+        client, pages, crawl_result, javascript, correlation,
+        sitemaps.get("result") or {}, security.get("result") or {},
+        robots, findings, findings_truncated,
+    )
+
+    track_status(
+        tracker, "web_discovery", overall,
+        "partial: some sources failed or were skipped"
+        if overall == "PARTIAL" else None,
+    )
+    modules = tracker.to_dict() if tracker is not None else {}
+    javascript_summary = javascript.get("jsluice_summary") or {}
+    report = build_web_report(
+        target={
+            "input": scope.input,
+            "base_url": scope.base_url,
+            "base_domain": scope.base_domain,
+            "origins": origins,
+            "seeds": seed_urls,
+        },
+        scope_info=scope.to_dict(),
+        status=overall,
+        started_at=started.isoformat(),
+        finished_at=finished.isoformat(),
+        duration_seconds=(finished - started).total_seconds(),
+        requests_used=client.request_count,
+        budget={
+            "max_requests": max_requests,
+            "timeout": timeout,
+            "delay": delay,
+            "depth": depth,
+            "max_pages": max_pages,
+            "max_js_files": max_js_files,
+            "max_sitemaps": max_sitemaps,
+            "concurrency": concurrency,
+            "verify_tls": verify_tls,
+        },
+        summary=summary,
+        robots={
+            "results": robots.get("results") or [],
+            "attempts": robots.get("attempts") or [],
+            "failures": robots.get("failures") or [],
+            "summary": robots.get("summary") or {},
+            "skipped_budget": robots.get("skipped_budget", 0),
+        },
+        sitemaps=build_sitemaps_section(sitemaps.get("result") or {}),
+        security_txt={
+            "files": (security.get("result") or {}).get("files") or [],
+            "attempts": (security.get("result") or {}).get("attempts") or [],
+            "failures": (security.get("result") or {}).get("failures") or [],
+            "summary": summarize_security_txt(security.get("result") or {}),
+            "stop_reason": (security.get("result") or {}).get("stop_reason"),
+        },
+        crawl=build_crawl_section(crawl_result),
+        javascript=build_javascript_section(
+            javascript.get("collection") or {},
+            javascript.get("endpoints") or [],
+            javascript.get("routes") or [],
+            frameworks,
+            javascript.get("domains") or {},
+            javascript.get("source_maps") or [],
+            javascript.get("secrets") or [],
+            javascript.get("public_identifiers") or [],
+            javascript.get("indicators") or [],
+            javascript_summary,
+            javascript.get("jsluice_error"),
+        ),
+        correlation=correlation.get("correlation") or {},
+        findings=findings,
+        modules=modules,
+        errors=errors,
+        katana=crawl_result.get("katana") or {},
+        jsluice=_jsluice_payload(javascript),
+    )
+    report["stage_statuses"] = statuses
+
+    emit("stage_start", "reporting")
+    if output_dir is not None:
+        try:
+            write_web_reports(output_dir, report, report_format)
+        except (OSError, ValueError) as error:
+            emit("stage_end", "reporting", status="FAILED",
+                 detail=str(error)[:200])
+            raise
+    emit("progress", "reporting", completed=1, total=1)
+    emit("stage_end", "reporting", status="COMPLETED")
+    logger.info(
+        "Web discovery %s: %d pages, %d endpoints, %d routes (%d requests)",
+        overall, len(pages), len(javascript.get("endpoints") or []),
+        len(javascript.get("routes") or []), client.request_count,
+    )
+    return report
+
+
+def _jsluice_payload(javascript: dict[str, Any]) -> dict[str, Any]:
+    """Return jsluice's own results plus a truthful skip reason."""
+    payload = dict(javascript.get("jsluice_result") or {})
+    if not payload.get("error"):
+        payload["error"] = javascript.get("jsluice_error")
+    return payload
+
+
+def _seed_plan(scope: WebScope,
+               seeds: Optional[Iterable[str]]) -> tuple[list[str], list[str]]:
+    extra_seeds = scope.filter_seeds(seeds or [])
+    seed_urls: list[str] = []
+    for url in scope.seed_urls + extra_seeds:
+        normalized = normalize_url(url)
+        if normalized and normalized not in seed_urls:
+            seed_urls.append(normalized)
+    return seed_urls, unique_origins(seed_urls)[:MAX_ORIGINS]
+
+
+def _overall_status(statuses: dict[str, str], has_endpoints: bool,
+                    has_pages: bool) -> str:
+    if statuses["crawl"] == "FAILED" \
+            and statuses["javascript"] in ("SKIPPED", "FAILED") \
+            and not has_endpoints and not has_pages:
+        return "FAILED"
+    if any(status in ("PARTIAL", "FAILED") for status in statuses.values()):
+        return "PARTIAL"
+    return "COMPLETED"
+
+
+def _summary(
+    client: Any,
+    pages: list[dict[str, Any]],
+    crawl_result: dict[str, Any],
+    javascript: dict[str, Any],
+    correlation: dict[str, Any],
+    sitemap_result: dict[str, Any],
+    security_result: dict[str, Any],
+    robots: dict[str, Any],
+    findings: list[dict[str, Any]],
+    findings_truncated: int,
+) -> dict[str, Any]:
+    stats = javascript.get("collection", {}).get("stats") or {}
+    endpoints = javascript.get("endpoints") or []
+    security_summary = summarize_security_txt(security_result)
+    return {
+        "pages": len(pages),
+        "pages_failed": len(crawl_result.get("failures") or []),
+        "javascript_resources": stats.get("total", 0),
+        "javascript_analyzed": stats.get("analyzed", 0),
+        "endpoints": len(endpoints),
+        "endpoints_high_confidence": sum(
+            1 for endpoint in endpoints
+            if endpoint.get("confidence") == "high"
+        ),
+        "endpoints_dynamic": sum(
+            1 for endpoint in endpoints if endpoint.get("dynamic")
+        ),
+        "routes": len(javascript.get("routes") or []),
+        "secrets": len(javascript.get("secrets") or []),
+        "public_identifiers": len(javascript.get("public_identifiers") or []),
+        "indicators": len(javascript.get("indicators") or []),
+        "findings": len(findings),
+        "findings_truncated": findings_truncated,
+        "findings_by_confidence": count_by_confidence(findings),
+        "sitemap_urls": (sitemap_result.get("analysis") or {}).get(
+            "total", 0
+        ),
+        "sitemap_files": len(sitemap_result.get("files") or []),
+        "security_txt_files": len(security_result.get("files") or []),
+        "security_txt_valid": security_summary.get("valid", 0),
+        "security_txt_expired": security_summary.get("expired", 0),
+        "robots_files": len(robots.get("results") or []),
+        "shared_endpoints": (correlation.get("correlation") or {}).get(
+            "summary", {}
+        ).get("shared_endpoints", 0),
+        "hosts": len((correlation.get("correlation") or {}).get("hosts")
+                     or []),
+        "katana_used": "katana" in (crawl_result.get("engines") or []),
+        "jsluice_available": bool(
+            (javascript.get("jsluice_result") or {}).get("available")
+        ),
+        "requests_used": client.request_count,
+    }
