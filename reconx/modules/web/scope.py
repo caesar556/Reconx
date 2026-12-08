@@ -15,7 +15,6 @@ address is not public, so the request is refused.
 
 from __future__ import annotations
 
-import ipaddress
 from typing import Any, Optional
 from urllib.parse import urljoin, urlsplit
 
@@ -63,8 +62,6 @@ class WebScope:
                 raise ScopeError("target URL is malformed")
             self.base_domain = host
             self.seed_urls = [normalized]
-            self.seed_path = parsed.path or "/"
-            self.default_scheme = parsed.scheme.lower()
         else:
             lowered = raw.lower()
             is_bare_host = (
@@ -83,8 +80,6 @@ class WebScope:
                 f"https://{self.base_domain}/",
                 f"http://{self.base_domain}/",
             ]
-            self.seed_path = "/"
-            self.default_scheme = "https"
 
         # Subdomain expansion only makes sense for named domains.
         self.allow_subdomains = bool(
@@ -150,9 +145,6 @@ class WebScope:
             return host == self.base_domain and self._initial_is_private
         return True
 
-    def is_in_scope(self, url: str) -> bool:
-        return self.validate_url(url)
-
     def resolve_redirect(self, from_url: str,
                          to_url: str) -> Optional[str]:
         """Resolve a redirect target only when it stays in scope."""
@@ -193,22 +185,6 @@ class WebScope:
             "explicit_url": self.explicit_url,
             "seed_urls": list(self.seed_urls),
         }
-
-    @staticmethod
-    def is_public_address(host: str) -> bool:
-        """True when a literal IP is globally routable (best effort)."""
-        try:
-            ip = ipaddress.ip_address(host.strip("[]"))
-        except ValueError:
-            return False
-        return not (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        )
 
 
 def _parse_url(url: str):

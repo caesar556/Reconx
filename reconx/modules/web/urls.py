@@ -191,13 +191,6 @@ def url_path(url: str) -> str:
     return parsed.path or "/"
 
 
-def url_host(url: str) -> Optional[str]:
-    parsed = split_url(url)
-    if parsed is None:
-        return None
-    return normalize_host(parsed.hostname)
-
-
 def is_javascript_url(url: str) -> bool:
     parsed = split_url(url)
     if parsed is None:

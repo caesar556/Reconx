@@ -11,12 +11,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import urlparse
 
+from reconx.config import (
+    CERT_SAN_DEFAULT_LIMIT,
+    CERT_SAN_DEFAULT_WORKERS,
+    HTTPX_DEFAULT_BATCH_SIZE,
+    HTTPX_DEFAULT_TIMEOUT,
+)
 from reconx.utils.intelligence import (
     build_host_intelligence,
     build_interesting_hosts,
     format_interesting_line,
     validate_cert_san_records,
 )
+from reconx.utils.output_manager import HTTP_ARTIFACTS
 
 if TYPE_CHECKING:
     from reconx.utils.execution_status import ModuleExecutionTracker
@@ -83,13 +90,13 @@ def _cert_details_for_host(host):
     return names, metadata
 
 
-def _cert_sans_for_host(host):
-    """Return DNS SAN names from the TLS certificate served by host."""
-    names, _metadata = _cert_details_for_host(host)
-    return names
-
-
-def _harvest_cert_sans_detailed(records, domain):
+def _harvest_cert_sans_detailed(
+    records,
+    domain,
+    workers=CERT_SAN_DEFAULT_WORKERS,
+    limit=CERT_SAN_DEFAULT_LIMIT,
+    stats=None,
+):
     """
     Harvest certificate SANs with provenance from unique HTTPS hosts.
 
@@ -98,10 +105,22 @@ def _harvest_cert_sans_detailed(records, domain):
     certificate) and certificate metadata, after scope validation
     and (hostname, discovered_from) deduplication.  The plain list
     preserves the cert_sans.txt backward-compatible output.
+
+    ``limit`` caps the number of certificates (hosts) processed, not
+    the number of SAN entries; 0 means no limit.  ``stats`` is filled
+    for the caller's execution-status reporting.
     """
+
+    if stats is None:
+        stats = {}
+    stats.update({
+        "hosts": 0, "processed": 0, "skipped": 0,
+        "san_names": 0, "provenance": 0, "unavailable": None,
+    })
 
     if not shutil.which("openssl"):
         logger.warning("openssl not found, skipping cert SAN harvest.")
+        stats["unavailable"] = "OPENSSL_NOT_FOUND"
         return [], []
 
     hosts = sorted({
@@ -110,19 +129,34 @@ def _harvest_cert_sans_detailed(records, domain):
         if record.get("scheme") == "https"
         and urlparse(record.get("url", "")).hostname
     })
+    stats["hosts"] = len(hosts)
 
     if not hosts:
         return [], []
 
+    if limit and limit > 0:
+        selected_hosts = hosts[:limit]
+        stats["skipped"] = len(hosts) - len(selected_hosts)
+    else:
+        selected_hosts = hosts
+    stats["processed"] = len(selected_hosts)
+
     candidates: list[dict[str, Any]] = []
 
-    with ThreadPoolExecutor(max_workers=20) as executor:
+    with ThreadPoolExecutor(
+        max_workers=max(1, min(int(workers), len(selected_hosts)))
+    ) as executor:
         details_by_host = dict(
-            zip(hosts, executor.map(_cert_details_for_host, hosts))
+            zip(
+                selected_hosts,
+                executor.map(_cert_details_for_host, selected_hosts),
+            )
         )
 
-    for discovered_from in hosts:
-        names, certificate = details_by_host.get(discovered_from, (set(), {}))
+    for discovered_from in selected_hosts:
+        names, certificate = details_by_host.get(
+            discovered_from, (set(), {})
+        )
         for name in sorted(names):
             candidates.append(
                 {
@@ -138,21 +172,35 @@ def _harvest_cert_sans_detailed(records, domain):
         key=lambda r: (r["hostname"], r["discovered_from"] or "")
     )
     unique_names = sorted({record["hostname"] for record in provenance})
+    stats["san_names"] = len(unique_names)
+    stats["provenance"] = len(provenance)
     return unique_names, provenance
 
 
-def _harvest_cert_sans(records, domain):
-    """Backward-compatible wrapper: unique SAN hostnames only."""
-    unique_names, _provenance = _harvest_cert_sans_detailed(records, domain)
-    return unique_names
+def _clear_http_artifacts(output_dir) -> None:
+    """Remove the previous run's HTTP artifacts before probing.
+
+    A failed phase must never leave an old ``httpx.json``,
+    ``live_hosts.txt`` or certificate file looking like current output.
+    Successful unrelated phases are untouched.
+    """
+    if output_dir is None:
+        return
+    base = Path(output_dir)
+    for name in HTTP_ARTIFACTS.values():
+        (base / name).unlink(missing_ok=True)
 
 
 def run_httpx(
     subdomains,
     progress_callback=None,
-    batch_size=100,
+    batch_size=HTTPX_DEFAULT_BATCH_SIZE,
+    timeout=HTTPX_DEFAULT_TIMEOUT,
     output_dir=None,
     domain=None,
+    skip_cert_sans=False,
+    cert_san_workers=CERT_SAN_DEFAULT_WORKERS,
+    cert_san_limit=CERT_SAN_DEFAULT_LIMIT,
     execution_tracker: Optional["ModuleExecutionTracker"] = None
 ):
     """
@@ -163,6 +211,8 @@ def run_httpx(
 
     Returns a list of live HTTP services.
     """
+
+    _clear_http_artifacts(output_dir)
 
     if not subdomains:
         logger.warning("No subdomains to probe.")
@@ -208,7 +258,7 @@ def run_httpx(
             try:
                 stdout, _ = process.communicate(
                     input="\n".join(batch),
-                    timeout=600
+                    timeout=timeout
                 )
 
             except KeyboardInterrupt:
@@ -285,9 +335,9 @@ def run_httpx(
 
         # Save results
         output_file = (
-            Path(output_dir) / "live_hosts.txt"
+            Path(output_dir) / HTTP_ARTIFACTS["live_hosts"]
             if output_dir is not None
-            else Path("live_hosts.txt")
+            else Path(HTTP_ARTIFACTS["live_hosts"])
         )
         output_file.parent.mkdir(parents=True, exist_ok=True)
         with open(output_file, "w") as file:
@@ -296,24 +346,57 @@ def run_httpx(
         if output_dir is not None:
             output_path = Path(output_dir)
 
-            (output_path / "httpx.json").write_text(
+            (output_path / HTTP_ARTIFACTS["httpx"]).write_text(
                 json.dumps(records, indent=2),
                 encoding="utf-8"
             )
 
-            cert_sans, cert_san_records = _harvest_cert_sans_detailed(
-                records, domain
-            )
+            cert_sans, cert_san_records = [], []
+            if execution_tracker is not None:
+                execution_tracker.start("cert_sans")
+            if skip_cert_sans:
+                if execution_tracker is not None:
+                    execution_tracker.skip("cert_sans", error="DISABLED")
+                logger.info("Certificate SAN harvesting disabled.")
+            else:
+                san_stats: dict[str, Any] = {}
+                cert_sans, cert_san_records = _harvest_cert_sans_detailed(
+                    records,
+                    domain,
+                    workers=cert_san_workers,
+                    limit=cert_san_limit,
+                    stats=san_stats,
+                )
+                if execution_tracker is not None:
+                    if san_stats.get("unavailable"):
+                        execution_tracker.skip(
+                            "cert_sans", error=san_stats["unavailable"]
+                        )
+                    elif not san_stats.get("processed"):
+                        execution_tracker.skip(
+                            "cert_sans", error="NO_HTTPS_HOSTS"
+                        )
+                    elif san_stats.get("skipped"):
+                        execution_tracker.partial(
+                            "cert_sans",
+                            error=(
+                                "CERT_SAN_LIMIT_REACHED: "
+                                f"{san_stats['skipped']} certificate(s) "
+                                "not processed"
+                            ),
+                        )
+                    else:
+                        execution_tracker.complete("cert_sans")
 
-            (output_path / "cert_sans.txt").write_text(
-                "\n".join(cert_sans) + ("\n" if cert_sans else ""),
-                encoding="utf-8"
-            )
+                (output_path / HTTP_ARTIFACTS["cert_sans"]).write_text(
+                    "\n".join(cert_sans) + ("\n" if cert_sans else ""),
+                    encoding="utf-8"
+                )
 
-            (output_path / "cert_sans.json").write_text(
-                json.dumps(cert_san_records, indent=2),
-                encoding="utf-8"
-            )
+                (output_path / HTTP_ARTIFACTS["cert_sans_json"]).write_text(
+                    json.dumps(cert_san_records, indent=2),
+                    encoding="utf-8"
+                )
 
             # Signal-based interesting hosts (REVIEW never means
             # vulnerable).  __main__ rebuilds this from the merged
@@ -335,13 +418,15 @@ def run_httpx(
                 for entry in interesting_entries
             ]
 
-            (output_path / "interesting_hosts.txt").write_text(
+            (output_path / HTTP_ARTIFACTS["interesting_hosts"]).write_text(
                 "\n".join(interesting_lines)
                 + ("\n" if interesting_lines else ""),
                 encoding="utf-8"
             )
 
-            (output_path / "interesting_hosts.json").write_text(
+            (
+                output_path / HTTP_ARTIFACTS["interesting_hosts_json"]
+            ).write_text(
                 json.dumps(interesting_entries, indent=2),
                 encoding="utf-8"
             )

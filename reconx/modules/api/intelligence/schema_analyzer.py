@@ -237,15 +237,6 @@ def merge_schemas(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def schema_from_values(values: list[Any]) -> dict[str, Any]:
-    """Build one merged schema from repeated observations."""
-    merged: Optional[dict[str, Any]] = None
-    for value in values or []:
-        schema = infer_schema(value)
-        merged = schema if merged is None else merge_schemas(merged, schema)
-    return merged or {}
-
-
 def collect_response_fields(value: Any, *, prefix: str = "",
                             max_depth: int = _MAX_WALK_DEPTH,
                             max_fields: int = _MAX_RESPONSE_FIELDS,

@@ -5,6 +5,17 @@ from pathlib import Path
 # Override at runtime with: reconx -d <domain> --output-dir <path>
 OUTPUT_ROOT = Path("output")
 
+# Domain reconnaissance defaults. CLI flags override these.
+SUBDOMAIN_DEFAULT_TIMEOUT = 300.0
+CRTSH_DEFAULT_TIMEOUT = 120.0
+DNS_DEFAULT_WORKERS = 50
+DNS_DEFAULT_TIMEOUT = 3.0
+DNS_DEFAULT_LIFETIME = 5.0
+HTTPX_DEFAULT_BATCH_SIZE = 100
+HTTPX_DEFAULT_TIMEOUT = 600.0
+CERT_SAN_DEFAULT_WORKERS = 20
+CERT_SAN_DEFAULT_LIMIT = 0  # 0 = no limit (existing behavior)
+
 # API Mode defaults (reconx api). CLI flags override these.
 API_DEFAULT_MAX_REQUESTS = 100
 API_DEFAULT_TIMEOUT = 10.0

@@ -8,7 +8,7 @@ from typing import Any, Callable, Optional
 from reconx.modules.web.discovery.common import record_error
 from reconx.modules.web.robots import parse_robots, robots_url, summarize_robots
 from reconx.modules.web.security_txt import discover_security_txt
-from reconx.modules.web.sitemaps import discover_sitemaps, summarize_sitemaps
+from reconx.modules.web.sitemaps import discover_sitemaps
 
 logger = logging.getLogger(__name__)
 

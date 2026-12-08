@@ -4,14 +4,18 @@ import logging
 import secrets
 import shutil
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+from reconx.config import DNS_DEFAULT_LIFETIME, DNS_DEFAULT_TIMEOUT, DNS_DEFAULT_WORKERS
 from reconx.modules.takeover_verification import (
     skip_verification,
     verify_candidates,
 )
+from reconx.utils.output_manager import DNS_ARTIFACTS, target_section_dir
 
 if TYPE_CHECKING:
     from reconx.utils.execution_status import ModuleExecutionTracker
@@ -36,6 +40,35 @@ def _require_dns():
             "Install it with: pip install dnspython "
             "(or run with .venv/bin/python)"
         )
+
+
+# One Resolver per worker thread: constructing a resolver (and reading
+# /etc/resolv.conf) for every hostname is the hot path in a large scan.
+_RESOLVER_STATE = threading.local()
+
+
+def _get_resolver(timeout: float = DNS_DEFAULT_TIMEOUT):
+    """Return this thread's resolver, rebuilding only if config changed.
+
+    The Resolver *class* is part of the cache key so test doubles (or a
+    future resolver implementation) are never served a stale instance.
+    """
+    resolver_class = dns.resolver.Resolver
+    cached = getattr(_RESOLVER_STATE, "resolver", None)
+    if (
+        cached is not None
+        and cached[0] is resolver_class
+        and cached[1] == timeout
+    ):
+        return cached[2]
+
+    resolver = resolver_class()
+    resolver.timeout = timeout
+    # Preserve the historical default lifetime (5s for the default 3s
+    # timeout) and never make the lifetime shorter than one attempt.
+    resolver.lifetime = max(DNS_DEFAULT_LIFETIME, timeout)
+    _RESOLVER_STATE.resolver = (resolver_class, timeout, resolver)
+    return resolver
 
 
 # Supported final failure categories for an unresolved hostname.
@@ -213,7 +246,9 @@ def dns_failure_statistics(
     }
 
 
-def _resolve_types_detailed(subdomain, record_types):
+def _resolve_types_detailed(
+    subdomain, record_types, timeout=DNS_DEFAULT_TIMEOUT
+):
     """
     Query the given record types for a subdomain.
 
@@ -228,9 +263,7 @@ def _resolve_types_detailed(subdomain, record_types):
 
     _require_dns()
 
-    resolver = dns.resolver.Resolver()
-    resolver.timeout = 3
-    resolver.lifetime = 5
+    resolver = _get_resolver(timeout)
 
     records = {record_type: [] for record_type in record_types}
     errors: list[str] = []
@@ -297,15 +330,29 @@ def _resolve_types_detailed(subdomain, record_types):
     return records, errors, resolver_errors
 
 
-def _resolve_types(subdomain, record_types):
+def _resolve_types(subdomain, record_types, timeout=DNS_DEFAULT_TIMEOUT):
     """Backward-compatible wrapper returning (records, errors)."""
     records, errors, _resolver_errors = _resolve_types_detailed(
-        subdomain, record_types
+        subdomain, record_types, timeout=timeout
     )
     return records, errors
 
 
-def resolve_dns(subdomain):
+def _resolve_parallel(
+    names, workers=DNS_DEFAULT_WORKERS, timeout=DNS_DEFAULT_TIMEOUT
+):
+    """Resolve distinct names with a bounded worker pool."""
+    names = list(names)
+    if not names:
+        return []
+    workers = max(1, int(workers))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        return list(
+            executor.map(partial(resolve_dns, timeout=timeout), names)
+        )
+
+
+def resolve_dns(subdomain, timeout=DNS_DEFAULT_TIMEOUT):
     """
     Resolve A, AAAA and CNAME records for a subdomain.
     Returns normalized DNS information, including the final
@@ -313,7 +360,7 @@ def resolve_dns(subdomain):
     """
 
     records, errors, resolver_errors = _resolve_types_detailed(
-        subdomain, ["A", "AAAA", "CNAME"]
+        subdomain, ["A", "AAAA", "CNAME"], timeout=timeout
     )
 
     result = {
@@ -363,7 +410,7 @@ def apex_collection_status(apex_records):
     return "PARTIAL" if has_records else "FAILED"
 
 
-def resolve_apex_records(domain):
+def resolve_apex_records(domain, timeout=DNS_DEFAULT_TIMEOUT):
     """
     Resolve infrastructure records for the apex domain (once, not
     per-host): NS, MX, TXT, SOA and CAA reveal mail/third-party
@@ -371,31 +418,41 @@ def resolve_apex_records(domain):
     """
 
     record_types = ["NS", "MX", "TXT", "SOA", "CAA"]
-    records, errors = _resolve_types(domain, record_types)
+    records, errors = _resolve_types(domain, record_types, timeout=timeout)
 
     return {"domain": domain, **records, "errors": errors}
 
 
-def detect_wildcard(domain):
+def detect_wildcard(
+    domain, timeout=DNS_DEFAULT_TIMEOUT, probes=2
+):
     """
     Detect wildcard DNS under domain by probing random labels.
 
     True when a random label resolves, meaning arbitrary subdomains
     exist and resolved-host counts may be inflated.
+
+    Probes are issued one at a time and stop at the first resolved
+    label: a concurrent pair would send a second query even when the
+    first already proved the wildcard, increasing target traffic.  The
+    probe count and early exit are therefore unchanged from the
+    previous behavior, while each probe still uses the shared bounded
+    resolver path.
     """
 
-    for _ in range(2):
-
+    for _ in range(max(1, probes)):
         label = f"reconx{secrets.token_hex(5)}.{domain}"
-        result = resolve_dns(label)
-
+        result = resolve_dns(label, timeout=timeout)
         if result["status"] in ("DNS_RESOLVED", "CNAME_FOUND"):
             return True
 
     return False
 
 
-def inspect_cname(dns_records, cache=None, workers=50):
+def inspect_cname(
+    dns_records, cache=None, workers=DNS_DEFAULT_WORKERS,
+    timeout=DNS_DEFAULT_TIMEOUT,
+):
     """
     Inspect CNAME records and identify potential dangling targets.
 
@@ -414,11 +471,11 @@ def inspect_cname(dns_records, cache=None, workers=50):
     })
 
     if missing_targets:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            results = executor.map(resolve_dns, missing_targets)
-
-            for target, target_result in zip(missing_targets, results):
-                cache[target] = target_result
+        for target, target_result in zip(
+            missing_targets,
+            _resolve_parallel(missing_targets, workers, timeout),
+        ):
+            cache[target] = target_result
 
     # Retry unresolved targets once: a query that timed out transiently
     # under parallel load must not masquerade as a dangling CNAME.
@@ -430,14 +487,14 @@ def inspect_cname(dns_records, cache=None, workers=50):
     })
 
     if unresolved_targets:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            results = executor.map(resolve_dns, unresolved_targets)
-
-            for target, target_result in zip(unresolved_targets, results):
-                if target_result["status"] != "DNS_UNRESOLVED" or (
-                    _failure_reason_for_record(target_result) == "NXDOMAIN"
-                ):
-                    cache[target] = target_result
+        for target, target_result in zip(
+            unresolved_targets,
+            _resolve_parallel(unresolved_targets, workers, timeout),
+        ):
+            if target_result["status"] != "DNS_UNRESOLVED" or (
+                _failure_reason_for_record(target_result) == "NXDOMAIN"
+            ):
+                cache[target] = target_result
 
     cname_results = []
 
@@ -471,7 +528,7 @@ def run_subzy(subdomains, output_dir):
     Preserve raw output for manual validation.
     """
 
-    output_file = output_dir / "subzy_raw.txt"
+    output_file = output_dir / DNS_ARTIFACTS["subzy_raw"]
 
     if not shutil.which("subzy"):
         logger.warning("Subzy is not installed.")
@@ -488,7 +545,7 @@ def run_subzy(subdomains, output_dir):
             "error": "NO_TARGETS"
         }
 
-    targets_file = output_dir / "subzy_targets.txt"
+    targets_file = output_dir / DNS_ARTIFACTS["subzy_targets"]
 
     targets_file.write_text(
         "\n".join(sorted(set(subdomains))) + "\n"
@@ -665,6 +722,14 @@ def merge_findings(cname_results, subzy_results):
     return list(findings.values())
 
 
+def _write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(data, indent=2) + "\n", encoding="utf-8"
+    )
+
+
 def run_dns_analysis(
     domain,
     subdomains,
@@ -672,7 +737,8 @@ def run_dns_analysis(
     status_callback=None,
     skip_subzy=False,
     skip_active_takeover=False,
-    dns_workers=50,
+    dns_workers=DNS_DEFAULT_WORKERS,
+    dns_timeout=DNS_DEFAULT_TIMEOUT,
     execution_tracker: Optional["ModuleExecutionTracker"] = None
 ):
     """
@@ -690,7 +756,7 @@ def run_dns_analysis(
         raise
 
     if output_dir is None:
-        output_dir = Path("output") / domain / "dns"
+        output_dir = target_section_dir("dns", domain)
     else:
         output_dir = Path(output_dir)
 
@@ -710,25 +776,18 @@ def run_dns_analysis(
 
     logger.info("DNS analysis started: %d targets", len(targets))
 
-    # DNS Resolution
+    # DNS Resolution (bounded workers, one resolver per worker thread)
     update_status("dns", "running")
 
-    with ThreadPoolExecutor(max_workers=dns_workers) as executor:
-        dns_records = list(executor.map(resolve_dns, targets))
+    dns_records = _resolve_parallel(targets, dns_workers, dns_timeout)
 
-    (output_dir / "dns_records.json").write_text(
-        json.dumps(dns_records, indent=4),
-        encoding="utf-8"
-    )
+    _write_json(output_dir / DNS_ARTIFACTS["records"], dns_records)
 
-    apex_records = resolve_apex_records(domain)
+    apex_records = resolve_apex_records(domain, timeout=dns_timeout)
 
-    (output_dir / "apex_records.json").write_text(
-        json.dumps(apex_records, indent=4),
-        encoding="utf-8"
-    )
+    _write_json(output_dir / DNS_ARTIFACTS["apex_records"], apex_records)
 
-    wildcard_dns = detect_wildcard(domain)
+    wildcard_dns = detect_wildcard(domain, timeout=dns_timeout)
 
     if wildcard_dns:
         logger.warning(
@@ -741,23 +800,17 @@ def run_dns_analysis(
     # CNAME Inspection (reuse resolved records instead of re-resolving)
     cache = {record["subdomain"]: record for record in dns_records}
     cname_results = inspect_cname(
-        dns_records, cache=cache, workers=dns_workers
+        dns_records, cache=cache, workers=dns_workers, timeout=dns_timeout
     )
 
-    (output_dir / "cname_records.json").write_text(
-        json.dumps(cname_results, indent=4),
-        encoding="utf-8"
-    )
+    _write_json(output_dir / DNS_ARTIFACTS["cname_records"], cname_results)
 
     dangling_results = [
         item for item in cname_results
         if item["potential_dangling"]
     ]
 
-    (output_dir / "dangling_dns.json").write_text(
-        json.dumps(dangling_results, indent=4),
-        encoding="utf-8"
-    )
+    _write_json(output_dir / DNS_ARTIFACTS["dangling"], dangling_results)
 
     # Subzy
     if skip_subzy:
@@ -833,9 +886,8 @@ def run_dns_analysis(
         if candidate.get("active_takeover")
     )
 
-    (output_dir / "takeover_candidates.json").write_text(
-        json.dumps(takeover_candidates, indent=4),
-        encoding="utf-8"
+    _write_json(
+        output_dir / DNS_ARTIFACTS["takeover_candidates"], takeover_candidates
     )
 
     dns_stats = dns_failure_statistics(dns_records)
@@ -860,10 +912,7 @@ def run_dns_analysis(
         "apex_records_status": apex_records_status
     }
 
-    (output_dir / "dns_summary.json").write_text(
-        json.dumps(summary, indent=4),
-        encoding="utf-8"
-    )
+    _write_json(output_dir / DNS_ARTIFACTS["summary"], summary)
 
     logger.info(
         "DNS analysis completed. resolved=%d cname=%d dangling=%d "

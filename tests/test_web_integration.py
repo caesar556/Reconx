@@ -648,6 +648,8 @@ class TestDomainModeWebPhase(unittest.TestCase):
                 "--web-no-katana", "--web-no-jsluice",
                 "--web-max-requests", "11", "--web-depth", "1",
                 "--web-max-pages", "5", "--web-max-js-files", "3",
+                "--web-timeout", "3.5", "--web-delay", "0.1",
+                "--web-concurrency", "2", "--web-max-sitemaps", "4",
             ]
             with patch.object(sys, "argv", argv):
                 with patch.object(main_mod, "run_subdomain_enum",
@@ -674,6 +676,10 @@ class TestDomainModeWebPhase(unittest.TestCase):
         self.assertEqual(captured["depth"], 1)
         self.assertEqual(captured["max_pages"], 5)
         self.assertEqual(captured["max_js_files"], 3)
+        self.assertEqual(captured["timeout"], 3.5)
+        self.assertEqual(captured["delay"], 0.1)
+        self.assertEqual(captured["concurrency"], 2)
+        self.assertEqual(captured["max_sitemaps"], 4)
         self.assertFalse(captured["use_katana"])
         self.assertFalse(captured["use_jsluice"])
         self.assertEqual(

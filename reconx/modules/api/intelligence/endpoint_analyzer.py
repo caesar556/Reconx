@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
-from urllib.parse import urlparse
 
 from reconx.modules.api.scope import normalize_path
 
@@ -175,7 +174,3 @@ def merge_authentication(existing: list[dict[str, Any]],
 def endpoint_key(endpoint: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
     return (normalize_path(endpoint.get("path") or ""),
             tuple(order_methods(endpoint.get("methods") or [])))
-
-
-def path_from_url(url: str) -> str:
-    return normalize_path(urlparse(url).path or "/")

@@ -454,7 +454,6 @@ def run_api_discovery(base_url: str, *, spec_path: Any = None,
     sub_statuses = tracker.to_dict() if tracker is not None else {}
 
     attempts = documentation_result.get("attempts") or []
-    all_attempts = local_attempts + attempts
     summary = {
         "overall_status": overall,
         "documentation_sources_found": len(documentation_result.get("specs") or [])

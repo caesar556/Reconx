@@ -1,12 +1,9 @@
 
 import argparse
-import json
 import logging
 from datetime import datetime, timezone
-from typing import Any
 
 from rich.console import Console
-from rich.logging import RichHandler
 from rich.progress import (
     Progress,
     SpinnerColumn,
@@ -14,96 +11,49 @@ from rich.progress import (
     TimeElapsedColumn,
 )
 
-from reconx.utils.validator import validate_target
+from reconx import __version__
 from reconx.config import (
+    CERT_SAN_DEFAULT_LIMIT,
+    CERT_SAN_DEFAULT_WORKERS,
+    DNS_DEFAULT_TIMEOUT,
+    DNS_DEFAULT_WORKERS,
+    HTTPX_DEFAULT_BATCH_SIZE,
+    HTTPX_DEFAULT_TIMEOUT,
+    WEB_DEFAULT_CONCURRENCY,
+    WEB_DEFAULT_DELAY,
     WEB_DEFAULT_DEPTH,
     WEB_DEFAULT_MAX_JS_FILES,
     WEB_DEFAULT_MAX_PAGES,
     WEB_DEFAULT_MAX_REQUESTS,
+    WEB_DEFAULT_MAX_SITEMAPS,
+    WEB_DEFAULT_TIMEOUT,
 )
-from reconx.utils.output_manager import OutputManager
-from reconx.utils.execution_status import ModuleExecutionTracker
-from reconx.utils.intelligence import (
-    build_host_intelligence,
-    build_interesting_hosts,
-    format_interesting_line,
-    normalize_hostname,
-    normalize_technologies,
-    validate_cert_san_records,
-)
-from reconx.modules.subdomains import run_subdomain_enum
-from reconx.modules.dns_analysis import apex_collection_status, run_dns_analysis
+from reconx.domain_report import finalize_domain_run
+from reconx.modules.dns_analysis import run_dns_analysis
 from reconx.modules.http_probe import run_httpx
+from reconx.modules.subdomains import SOURCE_NAMES, run_subdomain_enum
+from reconx.utils.argparse_types import bounded_float, bounded_int
+from reconx.utils.execution_status import ModuleExecutionTracker
+from reconx.utils.output_manager import OutputManager, clean_target_output
+from reconx.utils.progress_ui import configure_rich_logging
+from reconx.utils.validator import validate_target
 
 
 console = Console()
 logger = logging.getLogger(__name__)
 
 
-def _read_subdomain_sources(output) -> dict[str, list[str]]:
-    """Map normalized hostname -> discovery sources from tool files."""
-    source_files = (
-        ("subfinder", output.subfinder_output),
-        ("assetfinder", output.assetfinder_output),
-        ("crtsh", output.crtsh_output),
-    )
-    sources_by_host: dict[str, list[str]] = {}
-    for source, path in source_files:
-        if not path.exists():
-            continue
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError as error:
-            logger.warning("Could not read %s: %s", path, error)
-            continue
-        for line in lines:
-            host = normalize_hostname(line)
-            if host is None:
-                continue
-            bucket = sources_by_host.setdefault(host, [])
-            if source not in bucket:
-                bucket.append(source)
-    return sources_by_host
-
-
-def _read_cert_san_records(output, domain, http_status) -> list[dict[str, Any]]:
-    """Load SAN provenance records; never reuse stale data after failure."""
-    if http_status == "FAILED":
-        return []
-
-    if output.cert_sans_json_output.exists():
-        try:
-            data = json.loads(
-                output.cert_sans_json_output.read_text(encoding="utf-8")
-            )
-        except (json.JSONDecodeError, OSError) as error:
-            logger.warning("Malformed cert_sans.json: %s", error)
-        else:
-            if isinstance(data, list):
-                return validate_cert_san_records(data, domain)
-            logger.warning("cert_sans.json is not a list; ignoring it.")
-
-    if output.cert_sans_output.exists():
-        try:
-            lines = output.cert_sans_output.read_text(
-                encoding="utf-8"
-            ).splitlines()
-        except OSError as error:
-            logger.warning("Could not read cert_sans.txt: %s", error)
-            return []
-        return validate_cert_san_records(
-            (
-                {
-                    "hostname": line,
-                    "source": "cert_san",
-                    "discovered_from": None,
-                    "certificate": {},
-                }
-                for line in lines
-            ),
-            domain,
+def _parse_sources(value):
+    names = [part.strip().lower() for part in value.split(",") if part.strip()]
+    if not names:
+        raise argparse.ArgumentTypeError("at least one source is required")
+    unknown = sorted(set(names) - set(SOURCE_NAMES))
+    if unknown:
+        raise argparse.ArgumentTypeError(
+            "unknown source(s): " + ", ".join(unknown)
+            + "; choose from " + ", ".join(SOURCE_NAMES)
         )
-    return []
+    return list(dict.fromkeys(names))
 
 
 _WEB_STAGE_LABELS = {
@@ -166,6 +116,83 @@ def main():
     )
 
     parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+        help="Show the ReconX version and exit"
+    )
+
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="Remove this target's existing output under the output root "
+             "before scanning (other targets are preserved)"
+    )
+
+    parser.add_argument(
+        "--sources",
+        type=_parse_sources,
+        default=None,
+        metavar="LIST",
+        help="Comma-separated passive sources to run: "
+             f"{', '.join(SOURCE_NAMES)} (default: all)"
+    )
+
+    parser.add_argument(
+        "--dns-workers",
+        type=bounded_int(1, 200, "dns-workers"),
+        default=None,
+        help="Concurrent DNS workers "
+             f"(default: {DNS_DEFAULT_WORKERS})"
+    )
+
+    parser.add_argument(
+        "--dns-timeout",
+        type=bounded_float(0.1, 60.0, "dns-timeout"),
+        default=None,
+        help="Per-query DNS timeout in seconds "
+             f"(default: {DNS_DEFAULT_TIMEOUT:g})"
+    )
+
+    parser.add_argument(
+        "--skip-cert-sans",
+        action="store_true",
+        help="Skip TLS certificate SAN harvesting during HTTP probing"
+    )
+
+    parser.add_argument(
+        "--cert-san-workers",
+        type=bounded_int(1, 100, "cert-san-workers"),
+        default=None,
+        help="Concurrent certificate workers "
+             f"(default: {CERT_SAN_DEFAULT_WORKERS})"
+    )
+
+    parser.add_argument(
+        "--cert-san-limit",
+        type=bounded_int(0, 100000, "cert-san-limit"),
+        default=None,
+        help="Maximum certificates (hosts) processed; 0 means unlimited "
+             f"(default: {CERT_SAN_DEFAULT_LIMIT})"
+    )
+
+    parser.add_argument(
+        "--httpx-batch-size",
+        type=bounded_int(1, 10000, "httpx-batch-size"),
+        default=None,
+        help="Hosts per httpx subprocess "
+             f"(default: {HTTPX_DEFAULT_BATCH_SIZE})"
+    )
+
+    parser.add_argument(
+        "--httpx-timeout",
+        type=bounded_float(1.0, 86400.0, "httpx-timeout"),
+        default=None,
+        help="Per-httpx-batch timeout in seconds "
+             f"(default: {HTTPX_DEFAULT_TIMEOUT:g})"
+    )
+
+    parser.add_argument(
         "--skip-dns",
         action="store_true",
         help="Skip DNS analysis phase"
@@ -191,26 +218,66 @@ def main():
     )
 
     parser.add_argument(
-        "--web-max-requests", type=int, default=WEB_DEFAULT_MAX_REQUESTS,
+        "--web-max-requests",
+        type=bounded_int(1, 1_000_000, "web-max-requests"),
+        default=WEB_DEFAULT_MAX_REQUESTS,
         help="Web phase request budget "
              f"(default: {WEB_DEFAULT_MAX_REQUESTS})"
     )
 
     parser.add_argument(
-        "--web-depth", type=int, default=WEB_DEFAULT_DEPTH,
+        "--web-depth",
+        type=bounded_int(0, 100, "web-depth"),
+        default=WEB_DEFAULT_DEPTH,
         help=f"Web crawl depth (default: {WEB_DEFAULT_DEPTH})"
     )
 
     parser.add_argument(
-        "--web-max-pages", type=int, default=WEB_DEFAULT_MAX_PAGES,
+        "--web-max-pages",
+        type=bounded_int(1, 1_000_000, "web-max-pages"),
+        default=WEB_DEFAULT_MAX_PAGES,
         help="Maximum pages in the web phase "
              f"(default: {WEB_DEFAULT_MAX_PAGES})"
     )
 
     parser.add_argument(
-        "--web-max-js-files", type=int, default=WEB_DEFAULT_MAX_JS_FILES,
+        "--web-max-js-files",
+        type=bounded_int(0, 1_000_000, "web-max-js-files"),
+        default=WEB_DEFAULT_MAX_JS_FILES,
         help="Maximum JavaScript files in the web phase "
              f"(default: {WEB_DEFAULT_MAX_JS_FILES})"
+    )
+
+    parser.add_argument(
+        "--web-timeout",
+        type=bounded_float(0.1, 600.0, "web-timeout"),
+        default=WEB_DEFAULT_TIMEOUT,
+        help="Web per-request timeout in seconds "
+             f"(default: {WEB_DEFAULT_TIMEOUT:g})"
+    )
+
+    parser.add_argument(
+        "--web-delay",
+        type=bounded_float(0.0, 3600.0, "web-delay"),
+        default=WEB_DEFAULT_DELAY,
+        help="Global delay between web requests in seconds "
+             f"(default: {WEB_DEFAULT_DELAY:g})"
+    )
+
+    parser.add_argument(
+        "--web-concurrency",
+        type=bounded_int(1, 100, "web-concurrency"),
+        default=WEB_DEFAULT_CONCURRENCY,
+        help="Concurrent web fetchers "
+             f"(default: {WEB_DEFAULT_CONCURRENCY})"
+    )
+
+    parser.add_argument(
+        "--web-max-sitemaps",
+        type=bounded_int(0, 1_000_000, "web-max-sitemaps"),
+        default=WEB_DEFAULT_MAX_SITEMAPS,
+        help="Maximum sitemap files in the web phase "
+             f"(default: {WEB_DEFAULT_MAX_SITEMAPS})"
     )
 
     parser.add_argument(
@@ -228,6 +295,16 @@ def main():
 
     if not validate_target(domain):
         parser.error("Invalid target domain")
+
+    if args.clean:
+        try:
+            removed = clean_target_output(domain, args.output_dir)
+        except ValueError as error:
+            parser.error(str(error))
+        if removed:
+            console.print(
+                f"[dim]Cleaned previous output for {domain}[/dim]"
+            )
 
     output = OutputManager(domain, root=args.output_dir)
     execution_tracker = ModuleExecutionTracker()
@@ -250,19 +327,7 @@ def main():
         # print cleanly above the live progress display instead of
         # corrupting its redraw (which duplicated banner snapshots
         # in the terminal scrollback).
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(message)s",
-            datefmt="[%X]",
-            handlers=[
-                RichHandler(
-                    console=progress.console,
-                    rich_tracebacks=True,
-                    show_path=False,
-                )
-            ],
-            force=True,
-        )
+        configure_rich_logging(progress.console)
 
         subfinder_task = progress.add_task(
             "[yellow]Subfinder: Waiting",
@@ -338,11 +403,15 @@ def main():
 
         # Phase 1: Subdomain Enumeration
         try:
+            enum_kwargs = {}
+            if args.sources is not None:
+                enum_kwargs["sources"] = args.sources
             subdomains = run_subdomain_enum(
                 domain,
                 status_callback=update_status,
                 output_dir=output.subdomains_dir,
-                execution_tracker=execution_tracker
+                execution_tracker=execution_tracker,
+                **enum_kwargs,
             )
         except Exception as e:
             if not execution_tracker.has_final_status("subdomain_enum"):
@@ -373,6 +442,11 @@ def main():
             )
         else:
             try:
+                dns_kwargs = {}
+                if args.dns_workers is not None:
+                    dns_kwargs["dns_workers"] = args.dns_workers
+                if args.dns_timeout is not None:
+                    dns_kwargs["dns_timeout"] = args.dns_timeout
                 dns_data = run_dns_analysis(
                     domain,
                     subdomains,
@@ -380,7 +454,8 @@ def main():
                     status_callback=update_status,
                     skip_subzy=args.skip_subzy,
                     skip_active_takeover=args.skip_active_takeover,
-                    execution_tracker=execution_tracker
+                    execution_tracker=execution_tracker,
+                    **dns_kwargs,
                 )
             except Exception as e:
                 if not execution_tracker.has_final_status("dns_analysis"):
@@ -421,12 +496,24 @@ def main():
         )
 
         try:
+            httpx_kwargs = {}
+            if args.skip_cert_sans:
+                httpx_kwargs["skip_cert_sans"] = True
+            if args.cert_san_workers is not None:
+                httpx_kwargs["cert_san_workers"] = args.cert_san_workers
+            if args.cert_san_limit is not None:
+                httpx_kwargs["cert_san_limit"] = args.cert_san_limit
+            if args.httpx_batch_size is not None:
+                httpx_kwargs["batch_size"] = args.httpx_batch_size
+            if args.httpx_timeout is not None:
+                httpx_kwargs["timeout"] = args.httpx_timeout
             live_hosts = run_httpx(
                 subdomains,
                 progress_callback=httpx_progress,
                 output_dir=output.http_dir,
                 domain=domain,
-                execution_tracker=execution_tracker
+                execution_tracker=execution_tracker,
+                **httpx_kwargs,
             )
         except Exception as e:
             if not execution_tracker.has_final_status("http_probe"):
@@ -493,14 +580,20 @@ def main():
                 web_task,
                 description="[cyan]Web: Starting"
             )
+            output.ensure_web_dir()
+            output.clear_web_artifacts()
             try:
                 web_report = run_web_discovery(
                     domain,
                     seeds=_web_seed_urls(live_hosts),
                     max_requests=args.web_max_requests,
+                    timeout=args.web_timeout,
+                    delay=args.web_delay,
                     depth=args.web_depth,
                     max_pages=args.web_max_pages,
+                    concurrency=args.web_concurrency,
                     max_js_files=args.web_max_js_files,
+                    max_sitemaps=args.web_max_sitemaps,
                     use_katana=not args.web_no_katana,
                     use_jsluice=not args.web_no_jsluice,
                     output_dir=output.web_dir,
@@ -532,217 +625,19 @@ def main():
                     description=f"[{style}]{marker} Web: {web_status}"
                 )
 
-    dns_summary = dns_data["summary"] if dns_data else {}
-
-    # A FAILED http probe must not resurrect stale httpx.json from a
-    # previous run as if it were fresh successful output.
-    http_status = execution_tracker.status_of("http_probe")
-    httpx_records = []
-    if http_status != "FAILED" and output.httpx_json_output.exists():
-        try:
-            loaded = json.loads(
-                output.httpx_json_output.read_text(encoding="utf-8")
-            )
-        except (json.JSONDecodeError, OSError) as error:
-            logger.warning("Malformed httpx.json: %s", error)
-            loaded = []
-        if isinstance(loaded, list):
-            httpx_records = [
-                record for record in loaded if isinstance(record, dict)
-            ]
-        elif isinstance(loaded, dict):
-            httpx_records = [loaded]
-
-    status_histogram = {}
-    tech_histogram = {}
-
-    for record in httpx_records:
-
-        status = record.get("status_code")
-
-        if status is not None:
-            key = str(status)
-            status_histogram[key] = status_histogram.get(key, 0) + 1
-
-        for tech in record.get("tech") or []:
-            tech_histogram[tech] = tech_histogram.get(tech, 0) + 1
-
-    technologies_normalized = normalize_technologies(httpx_records)
-    subdomain_sources = _read_subdomain_sources(output)
-    subdomain_source_counts = {
-        source: sum(
-            1 for sources in subdomain_sources.values() if source in sources
-        )
-        for source in ("subfinder", "assetfinder", "crtsh")
-    }
-    cert_san_records = _read_cert_san_records(
-        output, domain, http_status
-    )
-    dns_records_for_intelligence = (
-        dns_data.get("dns_records") or [] if dns_data else []
-    )
-    host_intelligence = build_host_intelligence(
-        subdomain_sources,
-        dns_records_for_intelligence,
-        httpx_records,
-        cert_san_records,
+    finalize_domain_run(
         domain=domain,
+        output=output,
+        execution_tracker=execution_tracker,
+        subdomains=subdomains,
+        live_hosts=live_hosts,
+        dns_data=dns_data,
+        web_report=web_report,
+        started_at=started_at,
+        skip_dns=args.skip_dns,
+        web_enabled=args.web,
+        console=console,
     )
-    output.write_json(output.host_intelligence_output, host_intelligence)
-
-    interesting_entries = build_interesting_hosts(host_intelligence)
-    interesting_count = len(interesting_entries)
-    interesting_lines = [
-        format_interesting_line(entry) for entry in interesting_entries
-    ]
-    output.write_text(
-        output.interesting_hosts_output,
-        "\n".join(interesting_lines)
-        + ("\n" if interesting_lines else ""),
-    )
-    output.write_json(
-        output.interesting_hosts_json_output, interesting_entries
-    )
-
-    if http_status in ("COMPLETED", "PARTIAL"):
-        unique_sans = sorted(
-            {record["hostname"] for record in cert_san_records}
-        )
-        ssl_summary = {
-            "cert_sans_count": len(unique_sans),
-            "cert_san_records": len(cert_san_records),
-            "cert_sans": unique_sans,
-        }
-    else:
-        ssl_summary = None
-
-    if dns_summary:
-        apex_records_status = dns_summary.get("apex_records_status")
-        if apex_records_status is None and dns_data:
-            apex_records_status = apex_collection_status(
-                dns_data.get("apex_records") or {}
-            )
-    elif args.skip_dns:
-        apex_records_status = "SKIPPED"
-    else:
-        apex_records_status = "FAILED"
-
-    finished_at = datetime.now(timezone.utc)
-    module_statuses = execution_tracker.to_dict()
-
-    web_summary = None
-    if web_report is not None:
-        web_stats = web_report.get("summary") or {}
-        web_summary = {
-            "status": web_report.get("overall_status"),
-            "pages": web_stats.get("pages", 0),
-            "javascript_resources": web_stats.get(
-                "javascript_resources", 0
-            ),
-            "endpoints": web_stats.get("endpoints", 0),
-            "endpoints_high_confidence": web_stats.get(
-                "endpoints_high_confidence", 0
-            ),
-            "endpoints_dynamic": web_stats.get("endpoints_dynamic", 0),
-            "routes": web_stats.get("routes", 0),
-            "secrets": web_stats.get("secrets", 0),
-            "public_identifiers": web_stats.get("public_identifiers", 0),
-            "sitemap_urls": web_stats.get("sitemap_urls", 0),
-            "security_txt_valid": web_stats.get("security_txt_valid", 0),
-            "shared_endpoints": web_stats.get("shared_endpoints", 0),
-            "requests_used": web_report.get("requests_used", 0),
-            "output_dir": str(output.web_dir),
-        }
-
-    run_summary = {
-        "domain": domain,
-        "started_at": started_at.isoformat(),
-        "finished_at": finished_at.isoformat(),
-        "duration_seconds": round(
-            (finished_at - started_at).total_seconds(), 4
-        ),
-        "output_dir": str(output.base_dir),
-        "subdomains": len(subdomains),
-        "subdomain_sources": subdomain_source_counts,
-        "live_hosts": len(live_hosts),
-        "dns": dns_summary or None,
-        "wildcard_dns": (
-            dns_summary.get("wildcard_dns") if dns_summary else None
-        ),
-        "apex_records_status": apex_records_status,
-        "modules": module_statuses,
-        "host_intelligence_count": len(host_intelligence),
-        "http": (
-            {
-                "status_histogram": status_histogram,
-                "tech_histogram": tech_histogram,
-                "technologies": technologies_normalized,
-                "interesting_hosts": interesting_count,
-            }
-            if httpx_records
-            else None
-        ),
-        "ssl": ssl_summary,
-        "web": web_summary,
-    }
-    output.write_json(output.run_summary, run_summary)
-
-    console.print("\n[bold green]Recon Summary[/bold green]")
-    console.print("=" * 50)
-    console.print(f"[+] Subdomains: {len(subdomains)}")
-    if dns_summary:
-        console.print(f"[+] DNS resolved: {dns_summary['dns_resolved']}")
-        console.print(
-            f"[+] DNS resolution rate: {dns_summary.get('resolution_rate', 0)}%"
-        )
-        console.print(
-            f"[+] Dangling candidates: {dns_summary['dangling_candidates']}"
-        )
-        console.print(
-            f"[+] Confirmed takeovers: "
-            f"{dns_summary.get('confirmed_takeovers', 0)}"
-        )
-    elif args.skip_dns:
-        console.print("[+] DNS: skipped")
-    console.print(f"[+] Live hosts: {len(live_hosts)}")
-    if args.web:
-        if web_report is None:
-            console.print("[+] Web discovery: failed")
-        else:
-            web_stats = web_report.get("summary") or {}
-            console.print(
-                f"[+] Web discovery: "
-                f"{web_report.get('overall_status', 'UNKNOWN')} | "
-                f"pages {web_stats.get('pages', 0)} | "
-                f"endpoints {web_stats.get('endpoints', 0)} | "
-                f"routes {web_stats.get('routes', 0)}"
-            )
-            console.print(
-                f"[+] Web secrets (redacted): "
-                f"{web_stats.get('secrets', 0)} | "
-                f"JS resources: {web_stats.get('javascript_resources', 0)}"
-            )
-            console.print(f"[+] Web report: {output.web_dir}")
-    if interesting_count:
-        console.print(f"[+] Interesting hosts: {interesting_count}")
-    if dns_summary.get("wildcard_dns"):
-        console.print(
-            "[bold yellow][!] Wildcard DNS detected — "
-            "host counts may be inflated[/bold yellow]"
-        )
-    for module_name, module_entry in module_statuses.items():
-        if module_entry["status"] in ("FAILED", "PARTIAL"):
-            console.print(
-                f"[bold yellow][!] Module {module_name}: "
-                f"{module_entry['status']}"
-                + (
-                    f" ({module_entry['error']})"
-                    if module_entry.get("error")
-                    else ""
-                )
-                + "[/bold yellow]"
-            )
-    console.print(f"[+] Output: {output.base_dir}")
 
 
 if __name__ == "__main__":

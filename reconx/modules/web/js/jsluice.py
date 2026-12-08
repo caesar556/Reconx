@@ -17,9 +17,9 @@ import logging
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterable, Optional
-from urllib.parse import urlsplit
 
 from reconx.modules.web.js.extract import merge_endpoint_observations
 from reconx.modules.web.js.secrets import (
@@ -32,6 +32,9 @@ from reconx.modules.web.urls import normalize_url, resolve_reference
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_BYTES = 2_000_000
+# URL and secret extraction are independent reads over the same staged
+# files, so they run concurrently under a fixed two-worker bound.
+OPERATION_WORKERS = 2
 
 
 def jsluice_available(binary: str = "jsluice") -> bool:
@@ -330,11 +333,8 @@ def run_jsluice(
             return base_result
         base_result["stats"]["files"] = len(names)
 
-        urls_stdout, urls_error = _invoke(
-            [binary, "urls", "-S", *names], root, timeout
-        )
-        secrets_stdout, secrets_error = _invoke(
-            [binary, "secrets", *names], root, timeout
+        urls_stdout, urls_error, secrets_stdout, secrets_error = (
+            _run_operations(binary, names, root, timeout)
         )
 
     partial = False
@@ -376,6 +376,28 @@ def run_jsluice(
         },
     })
     return base_result
+
+
+def _run_operations(
+    binary: str, names: list[str], cwd: Path, timeout: float
+) -> tuple[
+    str, dict[str, str] | None, str, dict[str, str] | None
+]:
+    """Run URL and secret extraction concurrently over the same files.
+
+    Each operation keeps its own output and error: one failing does not
+    discard the other's findings.
+    """
+    with ThreadPoolExecutor(max_workers=OPERATION_WORKERS) as executor:
+        urls_future = executor.submit(
+            _invoke, [binary, "urls", "-S", *names], cwd, timeout
+        )
+        secrets_future = executor.submit(
+            _invoke, [binary, "secrets", *names], cwd, timeout
+        )
+        urls_stdout, urls_error = urls_future.result()
+        secrets_stdout, secrets_error = secrets_future.result()
+    return urls_stdout, urls_error, secrets_stdout, secrets_error
 
 
 def _invoke(command: list[str], cwd: Path,

@@ -216,7 +216,9 @@ Fetcher = Callable[..., dict[str, Any]]
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Surface redirects as HTTPError so hops can be validated."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(
+        self, _req, _fp, _code, _msg, _headers, _newurl
+    ):
         return None
 
 

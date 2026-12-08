@@ -95,8 +95,10 @@ def fake_httpx(subdomains, progress_callback=None, output_dir=None,
 
 
 class TestRunSummary(unittest.TestCase):
-    def run_main(self, tmp, dns_side_effect=None):
+    def run_main(self, tmp, dns_side_effect=None, clean=False):
         argv = ["reconx", "-d", "example.com", "-o", tmp]
+        if clean:
+            argv.append("--clean")
         dns_fake = dns_side_effect or fake_dns_analysis
         with patch.object(sys, "argv", argv):
             with patch.object(
@@ -184,6 +186,23 @@ class TestRunSummary(unittest.TestCase):
         self.assertEqual(names, {"a.example.com", "hidden.example.com"})
         self.assertIn("signals=", txt)
         self.assertEqual(sans[0]["hostname"], "hidden.example.com")
+
+    def test_clean_flag_removes_only_current_target_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "example.com"
+            other = Path(tmp) / "other.com"
+            target.mkdir()
+            other.mkdir()
+            (target / "stale.txt").write_text("old")
+            (other / "keep.txt").write_text("keep")
+
+            summary, _base = self.run_main(tmp, clean=True)
+
+            self.assertFalse((target / "stale.txt").exists())
+            self.assertTrue((other / "keep.txt").exists())
+            self.assertIn("artifacts", summary)
+            for entry in summary["artifacts"]:
+                self.assertFalse(Path(entry["path"]).is_absolute())
 
     def test_dns_failure_does_not_crash_pipeline(self):
         def boom(*args, **kwargs):

@@ -92,10 +92,6 @@ class HttpResult:
     blocked_redirect: Optional[str] = None
 
     @property
-    def ok(self) -> bool:
-        return self.error is None and self.status is not None
-
-    @property
     def classification(self) -> str:
         if self.error:
             return self.error
@@ -128,22 +124,17 @@ class HttpResult:
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(
+        self, _req, _fp, _code, _msg, _headers, _newurl
+    ):
         return None  # surfaced as HTTPError; client follows manually
 
 
 def _urllib_transport(method: str, url: str, headers: dict[str, str],
                       timeout: float, verify_tls: bool,
                       max_bytes: int) -> tuple[Optional[int], dict[str, str], bytes]:
-    context = ssl.create_default_context()
-    if not verify_tls:
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
     request = urllib.request.Request(url, method=method, headers=headers)
-    opener = urllib.request.build_opener(
-        _NoRedirectHandler(),
-        urllib.request.HTTPSHandler(context=context),
-    )
+    opener = _opener_for(verify_tls)
     try:
         with opener.open(request, timeout=timeout) as response:
             body = response.read(max_bytes + 1) if method != "HEAD" else b""
@@ -160,8 +151,45 @@ def _urllib_transport(method: str, url: str, headers: dict[str, str],
         return error.code, hdrs, raw[:max_bytes], len(raw) > max_bytes
 
 
-class BudgetExceeded(Exception):
-    pass
+# TLS contexts are safe to share between threads and expensive to
+# build; openers keep per-thread connection-handler state.  Both caches
+# are keyed by the constructor identity so a test double (or a future
+# implementation) never receives a stale object.
+_CONTEXT_LOCK = threading.Lock()
+_TLS_CONTEXTS: dict[tuple[object, bool], ssl.SSLContext] = {}
+_OPENER_STATE = threading.local()
+
+
+def _tls_context(verify_tls: bool) -> ssl.SSLContext:
+    creator = ssl.create_default_context
+    key = (creator, bool(verify_tls))
+    with _CONTEXT_LOCK:
+        context = _TLS_CONTEXTS.get(key)
+        if context is None:
+            context = creator()
+            if not verify_tls:
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+            _TLS_CONTEXTS[key] = context
+    return context
+
+
+def _opener_for(verify_tls: bool) -> urllib.request.OpenerDirector:
+    builder = urllib.request.build_opener
+    context = _tls_context(verify_tls)
+    cached = getattr(_OPENER_STATE, "opener", None)
+    if (
+        cached is not None
+        and cached[0] is builder
+        and cached[1] is context
+    ):
+        return cached[2]
+    opener = builder(
+        _NoRedirectHandler(),
+        urllib.request.HTTPSHandler(context=context),
+    )
+    _OPENER_STATE.opener = (builder, context, opener)
+    return opener
 
 
 class ApiHttpClient:

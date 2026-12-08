@@ -209,9 +209,6 @@ class ApiScope:
             return False
         return True
 
-    def is_in_scope(self, url: str) -> bool:
-        return self.validate_url(url)
-
     def validate_redirect(self, from_url: str, to_url: str) -> bool:
         """A redirect may be followed only inside scope: same host,
         allowed scheme, under the base path. Cross-host redirects are
@@ -248,8 +245,3 @@ class ApiScope:
         if not self.validate_redirect(from_url, to_url):
             return None
         return urljoin(from_url, to_url.strip())
-
-    def assert_in_scope(self, url: str, *, is_initial: bool = False) -> str:
-        if not self.validate_url(url, is_initial=is_initial):
-            raise ScopeError(f"URL is outside authorized API scope: {url!r}")
-        return url

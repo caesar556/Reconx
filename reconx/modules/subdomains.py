@@ -1,18 +1,45 @@
+"""Subdomain enumeration from independent passive sources.
+
+Subfinder, Assetfinder and crt.sh are independent third-party services,
+so they run concurrently under a small, explicit worker bound.  Each
+source writes its own artifact and a failing source never discards the
+results of the others.  Merging happens in Python (set union), not in an
+external ``sort`` process.
+"""
+
+from __future__ import annotations
+
 import json
 import logging
 import subprocess
+import threading
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
+
+from reconx.config import (
+    CRTSH_DEFAULT_TIMEOUT,
+    SUBDOMAIN_DEFAULT_TIMEOUT,
+)
+from reconx.utils.intelligence import normalize_hostname
+from reconx.utils.output_manager import (
+    SUBDOMAIN_ARTIFACTS,
+    target_section_dir,
+)
 
 if TYPE_CHECKING:
     from reconx.utils.execution_status import ModuleExecutionTracker
 
 logger = logging.getLogger(__name__)
 
+SOURCE_NAMES = ("subfinder", "assetfinder", "crtsh")
+MAX_SOURCE_WORKERS = len(SOURCE_NAMES)
 
-def fetch_crtsh_subdomains(target):
+
+def fetch_crtsh_subdomains(target, timeout=CRTSH_DEFAULT_TIMEOUT):
     """
     Collect subdomains from crt.sh Certificate Transparency logs.
 
@@ -26,7 +53,7 @@ def fetch_crtsh_subdomains(target):
         headers={"User-Agent": "reconx"}
     )
 
-    with urllib.request.urlopen(request, timeout=120) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         entries = json.loads(
             response.read().decode("utf-8", errors="ignore")
         )
@@ -61,33 +88,84 @@ def fetch_crtsh_subdomains(target):
     return names
 
 
+def _normalize_source_lines(text: str) -> set[str]:
+    names: set[str] = set()
+    for line in (text or "").splitlines():
+        host = normalize_hostname(line)
+        if host:
+            names.add(host)
+    return names
+
+
+def _run_external(command, timeout):
+    """Run one recon binary with a hard timeout.
+
+    ``subprocess.run`` kills and reaps the child on timeout, so no
+    process is left orphaned.  Callers remove the source artifact.
+    """
+    return subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=timeout,
+    )
+
+
 def run_subdomain_enum(
     target,
     status_callback=None,
     output_dir=None,
-    execution_tracker: Optional["ModuleExecutionTracker"] = None,
+    execution_tracker: ModuleExecutionTracker | None = None,
+    sources: Iterable[str] | None = None,
+    max_workers: int | None = None,
 ):
+    """Run the selected passive sources concurrently and merge results.
 
-    subdomains = set()
+    ``sources`` preserves source-selection behavior: ``None`` means all
+    sources.  Total external request volume is unchanged by parallelism
+    because every source still runs exactly once.
+    """
 
     if output_dir is None:
-        output_dir = Path("output") / target / "subdomains"
+        output_dir = target_section_dir("subdomains", target)
     else:
         output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    subfinder_file = output_dir / "subfinder.txt"
-    assetfinder_file = output_dir / "assetfinder.txt"
-    crtsh_file = output_dir / "crtsh.txt"
-    merged_file = output_dir / "all_subdomains.txt"
+    source_files = {
+        "subfinder": output_dir / SUBDOMAIN_ARTIFACTS["subfinder"],
+        "assetfinder": output_dir / SUBDOMAIN_ARTIFACTS["assetfinder"],
+        "crtsh": output_dir / SUBDOMAIN_ARTIFACTS["crtsh"],
+    }
+    merged_file = output_dir / SUBDOMAIN_ARTIFACTS["merged"]
+
+    if sources is None:
+        selected = list(SOURCE_NAMES)
+    else:
+        requested = list(dict.fromkeys(str(item).lower() for item in sources))
+        unknown = sorted(set(requested) - set(SOURCE_NAMES))
+        if unknown:
+            raise ValueError(
+                "Unknown subdomain source(s): " + ", ".join(unknown)
+            )
+        selected = [name for name in SOURCE_NAMES if name in requested]
+    unselected = [name for name in SOURCE_NAMES if name not in selected]
+
+    # A file from a previous run must never be attributed to this one:
+    # every source artifact starts absent and is written on success.
+    for path in source_files.values():
+        path.unlink(missing_ok=True)
+    merged_file.unlink(missing_ok=True)
+
+    status_lock = threading.Lock()
 
     def update_status(tool, state):
-        if status_callback:
-            status_callback(tool, state)
-        else:
-            logger.info("%s: %s", tool, state)
-
-    failed_sources: list[str] = []
+        with status_lock:
+            if status_callback:
+                status_callback(tool, state)
+            else:
+                logger.info("%s: %s", tool, state)
 
     def tracker_start(name):
         if execution_tracker is not None:
@@ -102,132 +180,111 @@ def run_subdomain_enum(
             execution_tracker.fail(name, error)
         elif status == "PARTIAL":
             execution_tracker.partial(name, error=error)
+        elif status == "SKIPPED":
+            execution_tracker.skip(name, error=error)
 
     tracker_start("subdomain_enum")
+    for name in unselected:
+        tracker_finish(name, "SKIPPED", "SOURCE_NOT_SELECTED")
+        update_status(name, "skipped")
 
-    # Subfinder
-    tracker_start("subfinder")
-    update_status("subfinder", "running")
+    def collect(name: str) -> tuple[str, set[str], BaseException | None]:
+        tracker_start(name)
+        update_status(name, "running")
+        path = source_files[name]
+        names: set[str] = set()
+        error: BaseException | None = None
+        try:
+            if name == "subfinder":
+                result = _run_external(
+                    ["subfinder", "-d", target, "-silent"],
+                    SUBDOMAIN_DEFAULT_TIMEOUT,
+                )
+                path.write_text(result.stdout, encoding="utf-8")
+                names = _normalize_source_lines(result.stdout)
+            elif name == "assetfinder":
+                result = _run_external(
+                    ["assetfinder", "--subs-only", target],
+                    SUBDOMAIN_DEFAULT_TIMEOUT,
+                )
+                path.write_text(result.stdout, encoding="utf-8")
+                names = _normalize_source_lines(result.stdout)
+            else:
+                names = {
+                    host
+                    for host in (
+                        normalize_hostname(item)
+                        for item in fetch_crtsh_subdomains(target)
+                    )
+                    if host
+                }
+                path.write_text(
+                    "\n".join(sorted(names)) + ("\n" if names else ""),
+                    encoding="utf-8",
+                )
+        except (
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+            FileNotFoundError,
+            urllib.error.URLError,
+            TimeoutError,
+            json.JSONDecodeError,
+            OSError,
+        ) as exc:
+            error = exc
+        except Exception as exc:  # isolate unexpected source failures
+            error = exc
+            logger.exception("Unexpected %s failure", name)
 
-    try:
-        result = subprocess.run(
-            ["subfinder", "-d", target, "-silent"],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=300
-        )
+        if error is not None:
+            path.unlink(missing_ok=True)
+            tracker_finish(name, "FAILED", error)
+            update_status(name, "failed")
+            logger.warning("%s error: %s", name.title(), error)
+        else:
+            tracker_finish(name, "COMPLETED")
+            update_status(name, "completed")
+        return name, names, error
 
-        with open(subfinder_file, "w") as f:
-            f.write(result.stdout)
+    failed_sources: list[str] = []
+    names_by_source: dict[str, set[str]] = {}
+    workers = max_workers or min(len(selected) or 1, MAX_SOURCE_WORKERS)
+    workers = max(1, min(int(workers), MAX_SOURCE_WORKERS))
 
-        tracker_finish("subfinder", "COMPLETED")
-        update_status("subfinder", "completed")
+    if selected:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(collect, name): name for name in selected
+            }
+            for future in as_completed(futures):
+                name, names, error = future.result()
+                names_by_source[name] = names
+                if error is not None:
+                    failed_sources.append(name)
 
-    except (
-        subprocess.CalledProcessError,
-        subprocess.TimeoutExpired,
-        FileNotFoundError
-    ) as e:
-        failed_sources.append("subfinder")
-        tracker_finish("subfinder", "FAILED", e)
-        update_status("subfinder", "failed")
-        logger.warning("Subfinder error: %s", e)
-        # Do not return: assetfinder may still succeed.
-        # Remove any stale file so merging never mixes previous runs.
-        subfinder_file.unlink(missing_ok=True)
-
-    # Assetfinder
-    tracker_start("assetfinder")
-    update_status("assetfinder", "running")
-
-    try:
-        result = subprocess.run(
-            ["assetfinder", "--subs-only", target],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=300
-        )
-
-        with open(assetfinder_file, "w") as f:
-            f.write(result.stdout)
-
-        tracker_finish("assetfinder", "COMPLETED")
-        update_status("assetfinder", "completed")
-
-    except (
-        subprocess.CalledProcessError,
-        subprocess.TimeoutExpired,
-        FileNotFoundError
-    ) as e:
-        failed_sources.append("assetfinder")
-        tracker_finish("assetfinder", "FAILED", e)
-        update_status("assetfinder", "failed")
-        logger.warning("Assetfinder error: %s", e)
-        # Do not return: keep whatever subfinder found.
-        assetfinder_file.unlink(missing_ok=True)
-
-    # crt.sh (Certificate Transparency logs)
-    tracker_start("crtsh")
-    update_status("crtsh", "running")
-
-    try:
-        crtsh_names = fetch_crtsh_subdomains(target)
-
-        with open(crtsh_file, "w") as f:
-            f.write("\n".join(sorted(crtsh_names)))
-            if crtsh_names:
-                f.write("\n")
-
-        tracker_finish("crtsh", "COMPLETED")
-        update_status("crtsh", "completed")
-
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        json.JSONDecodeError,
-        OSError
-    ) as e:
-        failed_sources.append("crtsh")
-        tracker_finish("crtsh", "FAILED", e)
-        update_status("crtsh", "failed")
-        logger.warning("crt.sh error: %s", e)
-        crtsh_file.unlink(missing_ok=True)
-
-    # Merge results from whichever tools succeeded
-    result_files = [
-        tool_file
-        for tool_file in (subfinder_file, assetfinder_file, crtsh_file)
-        if tool_file.exists()
+    successful_sources = [
+        name for name in selected if name not in failed_sources
     ]
+    merged: set[str] = set()
+    for names in names_by_source.values():
+        merged.update(names)
+    merged = {host for host in merged if host}
 
-    if not result_files:
-        logger.error("All subdomain tools failed.")
+    if not successful_sources:
+        logger.error("All selected subdomain sources failed.")
         tracker_finish("subdomain_enum", "FAILED", "ALL_SOURCES_FAILED")
         merged_file.write_text("", encoding="utf-8")
         return set()
 
     try:
-        with open(merged_file, "w") as output_file:
-            subprocess.run(
-                ["sort", "-u", *[str(f) for f in result_files]],
-                stdout=output_file,
-                check=True
-            )
-
-    except subprocess.CalledProcessError as e:
-        logger.warning("Sorting error: %s", e)
-        tracker_finish("subdomain_enum", "FAILED", e)
+        merged_file.write_text(
+            "\n".join(sorted(merged)) + ("\n" if merged else ""),
+            encoding="utf-8",
+        )
+    except OSError as error:
+        logger.warning("Could not write merged subdomain file: %s", error)
+        tracker_finish("subdomain_enum", "FAILED", error)
         return set()
-
-    # Read results
-    with open(merged_file, "r") as file:
-        subdomains = {
-            line.strip()
-            for line in file
-            if line.strip()
-        }
 
     if failed_sources:
         tracker_finish(
@@ -238,6 +295,5 @@ def run_subdomain_enum(
     else:
         tracker_finish("subdomain_enum", "COMPLETED")
 
-    logger.info("Total unique subdomains: %d", len(subdomains))
-
-    return subdomains
+    logger.info("Total unique subdomains: %d", len(merged))
+    return merged

@@ -16,7 +16,6 @@ from collections import Counter
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-from reconx.modules.web.findings import make_finding
 from reconx.modules.web.urls import (
     classify_path_tags,
     first_segments,

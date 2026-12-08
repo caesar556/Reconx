@@ -342,6 +342,20 @@ def run_katana(
     }
 
 
+def _split_page_budget(max_pages: int) -> tuple[int, int]:
+    """Divide a crawl budget between native and Katana.
+
+    The sum never exceeds ``max_pages`` so running both engines cannot
+    double the crawl.  Katana gets no budget for a one-page scan; the
+    native engine remains canonical.
+    """
+    max_pages = max(0, int(max_pages))
+    if max_pages <= 1:
+        return max_pages, 0
+    native_budget = max(1, max_pages // 2)
+    return native_budget, max(0, max_pages - native_budget)
+
+
 def crawl_site(
     client: Any,
     scope: Any,
@@ -355,47 +369,122 @@ def crawl_site(
     crawl_timeout: float = 180.0,
     progress_callback: Optional[Callable[..., Any]] = None,
 ) -> dict[str, Any]:
-    """Run the native crawl and, when available, Katana."""
+    """Run the native crawl and, when available, Katana.
+
+    When both engines run they overlap under an explicit two-engine
+    budget: the page budget is split and Katana's own rate limit is
+    halved, so the combined peak request rate stays below Katana's
+    previous standalone rate.  Katana cannot share the Python client's
+    token bucket (separate process), so its ``-rl`` flag is the enforced
+    limiter for that side.
+    """
     available = bool(use_katana and katana_available())
-    native_depth = min(depth, 1) if available else depth
-    native = native_crawl(
-        client, scope, seeds,
-        depth=native_depth,
-        max_pages=max_pages,
-        concurrency=concurrency,
-        progress_callback=progress_callback,
-    )
+    native_result: dict[str, Any] = {
+        "engine": "native", "pages": [], "failures": [], "skipped": [],
+        "requests": 0, "budget_exhausted": False,
+    }
     katana_result: dict[str, Any] = {
         "available": available, "urls": [], "partial": False,
     }
-    if available:
-        remaining_pages = max(1, max_pages - len(native["pages"]))
-        katana_result = run_katana(
-            scope, seeds,
+    native_error: BaseException | None = None
+    katana_error: BaseException | None = None
+    katana_ran = False
+
+    if not available:
+        native_result = native_crawl(
+            client, scope, seeds,
             depth=depth,
-            max_pages=remaining_pages,
+            max_pages=max_pages,
             concurrency=concurrency,
-            timeout=getattr(client, "timeout", 10.0),
-            rate_limit=rate_limit,
-            crawl_timeout=crawl_timeout,
+            progress_callback=progress_callback,
         )
+    else:
+        native_budget, katana_budget = _split_page_budget(max_pages)
+        native_depth = min(depth, 1)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            native_future = executor.submit(
+                native_crawl,
+                client,
+                scope,
+                seeds,
+                depth=native_depth,
+                max_pages=native_budget,
+                concurrency=concurrency,
+                progress_callback=progress_callback,
+            )
+            katana_future = None
+            if katana_budget > 0:
+                katana_ran = True
+                katana_future = executor.submit(
+                    run_katana,
+                    scope,
+                    seeds,
+                    depth=depth,
+                    max_pages=katana_budget,
+                    concurrency=concurrency,
+                    timeout=getattr(client, "timeout", 10.0),
+                    rate_limit=max(1, rate_limit // 2),
+                    crawl_timeout=crawl_timeout,
+                )
+            else:
+                katana_result["error"] = "NO_PAGE_BUDGET"
+
+            try:
+                native_result = native_future.result()
+            except Exception as error:  # noqa: BLE001 - isolate one crawler
+                native_error = error
+                logger.warning("Native crawl failed: %s", error)
+            if katana_future is not None:
+                try:
+                    katana_result = katana_future.result()
+                except Exception as error:  # noqa: BLE001 - isolate one crawler
+                    katana_error = error
+                    logger.warning("Katana crawl failed: %s", error)
 
     engines = ["native"]
-    if katana_result.get("available"):
+    if katana_ran:
         engines.append("katana")
+
+    discovered: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for item in katana_result.get("urls") or []:
+        url = item.get("url")
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        discovered.append(item)
+
+    failures = list(native_result.get("failures") or [])
+    if native_error is not None:
+        failures.append({
+            "url": None,
+            "error": type(native_error).__name__,
+            "detail": str(native_error)[:300],
+        })
+    if katana_error is not None:
+        failures.append({
+            "url": None,
+            "error": type(katana_error).__name__,
+            "detail": str(katana_error)[:300],
+        })
+    elif katana_result.get("error"):
+        failures.append({
+            "url": None,
+            "error": katana_result.get("error"),
+            "detail": katana_result.get("detail"),
+        })
+
     return {
         "engines": engines,
-        "native": native,
+        "native": native_result,
         "katana": katana_result,
-        "pages": native["pages"],
-        "failures": list(native["failures"]) + (
-            [{
-                "url": None, "error": katana_result.get("error"),
-                "detail": katana_result.get("detail"),
-            }] if katana_result.get("error") else []
-        ),
-        "discovered_urls": katana_result.get("urls") or [],
+        "pages": native_result.get("pages") or [],
+        "failures": failures,
+        "discovered_urls": discovered,
         "partial": bool(
-            native["budget_exhausted"] or katana_result.get("partial")
+            native_result.get("budget_exhausted")
+            or katana_result.get("partial")
+            or native_error is not None
+            or katana_error is not None
         ),
     }

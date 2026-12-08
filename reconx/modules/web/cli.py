@@ -15,17 +15,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 from rich.console import Console
-from rich.logging import RichHandler
 from rich.markup import escape
-from rich.progress import (
-    BarColumn,
-    MofNCompleteColumn,
-    Progress,
-    SpinnerColumn,
-    TextColumn,
-    TimeElapsedColumn,
-)
 
+from reconx import __version__
 from reconx.config import (
     WEB_DEFAULT_CONCURRENCY,
     WEB_DEFAULT_DELAY,
@@ -40,6 +32,13 @@ from reconx.modules.web.crawl import katana_available
 from reconx.modules.web.js.jsluice import jsluice_available
 from reconx.modules.web.orchestrator import run_web_discovery
 from reconx.modules.web.scope import ScopeError, WebScope
+from reconx.utils.argparse_types import bounded_float, bounded_int
+from reconx.utils.output_manager import target_section_dir
+from reconx.utils.progress_ui import (
+    STATUS_STYLES,
+    StageProgressUI,
+    configure_rich_logging,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,19 +56,7 @@ _STAGE_LABELS = {
     "reporting": "Reports",
 }
 
-_STATUS_STYLES = {
-    "COMPLETED": "bold green",
-    "PARTIAL": "bold yellow",
-    "FAILED": "bold red",
-    "SKIPPED": "dim",
-}
-
-_STATUS_MARKERS = {
-    "COMPLETED": ("✓", "green"),
-    "PARTIAL": ("!", "yellow"),
-    "FAILED": ("✗", "red"),
-    "SKIPPED": ("-", "dim"),
-}
+_STATUS_STYLES = STATUS_STYLES
 
 
 def build_web_parser() -> argparse.ArgumentParser:
@@ -82,31 +69,41 @@ def build_web_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", action="append", default=[],
                         metavar="URL", help="Extra in-scope seed URL "
                         "(repeatable)")
-    parser.add_argument("--max-requests", type=int,
+    parser.add_argument("--max-requests", type=bounded_int(
+                            1, 1_000_000, "max-requests"),
                         default=WEB_DEFAULT_MAX_REQUESTS,
                         help="Maximum HTTP requests "
                              f"(default: {WEB_DEFAULT_MAX_REQUESTS})")
-    parser.add_argument("--timeout", type=float, default=WEB_DEFAULT_TIMEOUT,
+    parser.add_argument("--timeout", type=bounded_float(
+                            0.1, 600.0, "timeout"),
+                        default=WEB_DEFAULT_TIMEOUT,
                         help="Per-request timeout seconds "
                              f"(default: {WEB_DEFAULT_TIMEOUT:g})")
-    parser.add_argument("--delay", type=float, default=WEB_DEFAULT_DELAY,
+    parser.add_argument("--delay", type=bounded_float(
+                            0.0, 3600.0, "delay"),
+                        default=WEB_DEFAULT_DELAY,
                         help="Delay between requests seconds "
                              f"(default: {WEB_DEFAULT_DELAY:g})")
-    parser.add_argument("--depth", type=int, default=WEB_DEFAULT_DEPTH,
+    parser.add_argument("--depth", type=bounded_int(0, 100, "depth"),
+                        default=WEB_DEFAULT_DEPTH,
                         help=f"Crawl depth (default: {WEB_DEFAULT_DEPTH})")
-    parser.add_argument("--max-pages", type=int,
+    parser.add_argument("--max-pages", type=bounded_int(
+                            1, 1_000_000, "max-pages"),
                         default=WEB_DEFAULT_MAX_PAGES,
                         help="Maximum pages to crawl "
                              f"(default: {WEB_DEFAULT_MAX_PAGES})")
-    parser.add_argument("--max-js-files", type=int,
+    parser.add_argument("--max-js-files", type=bounded_int(
+                            0, 1_000_000, "max-js-files"),
                         default=WEB_DEFAULT_MAX_JS_FILES,
                         help="Maximum JavaScript files to fetch "
                              f"(default: {WEB_DEFAULT_MAX_JS_FILES})")
-    parser.add_argument("--max-sitemaps", type=int,
+    parser.add_argument("--max-sitemaps", type=bounded_int(
+                            0, 1_000_000, "max-sitemaps"),
                         default=WEB_DEFAULT_MAX_SITEMAPS,
                         help="Maximum sitemap files to fetch "
                              f"(default: {WEB_DEFAULT_MAX_SITEMAPS})")
-    parser.add_argument("--concurrency", type=int,
+    parser.add_argument("--concurrency", type=bounded_int(
+                            1, 100, "concurrency"),
                         default=WEB_DEFAULT_CONCURRENCY,
                         help="Concurrent fetchers "
                              f"(default: {WEB_DEFAULT_CONCURRENCY})")
@@ -116,7 +113,13 @@ def build_web_parser() -> argparse.ArgumentParser:
                         help="Use only the native crawler")
     parser.add_argument("--no-jsluice", action="store_true",
                         help="Use only the native JavaScript analyzers")
-    parser.add_argument("--output", default=None,
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+        help="Show the ReconX version and exit",
+    )
+    parser.add_argument("-o", "--output", default=None,
                         help="Output directory or report file path "
                              "(default: output/<host>/web/)")
     parser.add_argument("--format", choices=("json", "markdown", "both"),
@@ -130,97 +133,25 @@ def _default_output(target: str) -> Path:
     parsed = urlparse(target if "://" in target else f"//{target}")
     host = parsed.hostname or "target"
     host = re.sub(r"[^A-Za-z0-9._-]", "_", host).strip(".") or "target"
-    return Path("output") / host / "web"
+    return target_section_dir("web", host)
 
 
-class _WebProgressUI:
-    """Render orchestrator progress events with Rich."""
+class _WebProgressUI(StageProgressUI):
+    """Web rendering: stage labels plus quiet result decoration."""
 
     def __init__(self, target_console: Console) -> None:
-        self.progress = Progress(
-            SpinnerColumn(style="cyan"),
-            TextColumn("{task.description}"),
-            BarColumn(bar_width=22, complete_style="cyan",
-                      finished_style="green", pulse_style="cyan"),
-            MofNCompleteColumn(),
-            TextColumn("{task.fields[detail]}", style="dim", markup=True),
-            TimeElapsedColumn(),
-            console=target_console,
+        super().__init__(
+            target_console,
+            stage_labels=_STAGE_LABELS,
+            bar_width=22,
+            detail_limit=52,
         )
-        self._tasks: dict[str, Any] = {}
-        self._totals: dict[str, int] = {}
-        self._completed: dict[str, int] = {}
 
-    def __enter__(self) -> "_WebProgressUI":
-        self.progress.__enter__()
-        return self
-
-    def __exit__(self, *exc_info: Any) -> Any:
-        return self.progress.__exit__(*exc_info)
-
-    def handle(self, event: dict[str, Any]) -> None:
-        if not isinstance(event, dict):
-            return
-        stage = str(event.get("stage") or "")
-        kind = event.get("event")
-        if kind == "stage_start":
-            self._start(stage, event.get("total"))
-        elif kind == "progress":
-            self._advance(stage, event)
-        elif kind == "stage_end":
-            self._finish(stage, event)
-
-    def _start(self, stage: str, total: Any) -> None:
-        label = _STAGE_LABELS.get(stage, stage or "Stage")
-        try:
-            value = int(total or 0)
-        except (TypeError, ValueError):
-            value = 0
-        self._tasks[stage] = self.progress.add_task(
-            f"[bold cyan]{label}[/]", total=value, detail="")
-        self._totals[stage] = value
-        self._completed[stage] = 0
-
-    def _advance(self, stage: str, event: dict[str, Any]) -> None:
-        task_id = self._tasks.get(stage)
-        if task_id is None:
-            self._start(stage, event.get("total"))
-            task_id = self._tasks[stage]
-        try:
-            total = int(event.get("total") or self._totals.get(stage) or 0)
-            completed = int(event.get("completed") or 0)
-        except (TypeError, ValueError):
-            return
-        self._totals[stage] = total
-        self._completed[stage] = completed
-        detail = escape(_truncate(str(event.get("detail") or ""), 52))
-        result = event.get("result")
-        if result and result not in ("CRAWLING", "OK"):
-            detail = f"{detail} [dim]{escape(str(result))}[/]"
-        self.progress.update(task_id, total=total, completed=completed,
-                             detail=detail)
-
-    def _finish(self, stage: str, event: dict[str, Any]) -> None:
-        task_id = self._tasks.pop(stage, None)
-        if task_id is not None:
-            self.progress.update(task_id, visible=False)
-        status = str(event.get("status") or "COMPLETED")
-        label = _STAGE_LABELS.get(stage, stage or "Stage")
-        marker, style = _STATUS_MARKERS.get(status, ("-", "white"))
-        completed = self._completed.get(stage, 0)
-        planned = self._totals.get(stage) or 0
-        count = f"{completed}/{planned}" if planned else str(completed)
-        line = (f"[{style}]{marker}[/] [bold]{label}[/] "
-                f"[{_STATUS_STYLES.get(status, 'white')}]{status}[/] "
-                f"[dim]({count})[/]")
-        detail = str(event.get("detail") or "")
-        if detail:
-            line += f" [dim]- {escape(_truncate(detail, 72))}[/]"
-        self.progress.console.print(line, soft_wrap=True)
-
-
-def _truncate(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[: limit - 3] + "..."
+    def render_result(self, result: str, detail: str) -> str:
+        if result in ("CRAWLING", "OK"):
+            return detail
+        suffix = f"[dim]{escape(result)}[/]"
+        return f"{detail} {suffix}" if detail else suffix
 
 
 def _print_banner(scope: WebScope, output: Path, args: Any) -> None:
@@ -297,16 +228,7 @@ def run_web_cli(argv: list[str] | None = None) -> int:
 
     try:
         with ui:
-            logging.basicConfig(
-                level=logging.INFO,
-                format="%(message)s",
-                datefmt="[%X]",
-                handlers=[
-                    RichHandler(console=ui.progress.console,
-                                rich_tracebacks=True, show_path=False),
-                ],
-                force=True,
-            )
+            configure_rich_logging(ui.progress.console)
             report = run_web_discovery(
                 scope.input,
                 seeds=args.seed,

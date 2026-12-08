@@ -327,7 +327,18 @@ def build_host_intelligence(
     merging.  Output is sorted by hostname.
     """
     san_records = validate_cert_san_records(cert_san_records or [], domain)
-    san_hostnames = {record["hostname"] for record in san_records}
+    # Index once: the per-host loop below must not rescan every SAN
+    # record for every hostname (O(hosts * sans)).
+    san_by_hostname: dict[str, list[dict[str, Any]]] = {}
+    sans_by_discovered_from: dict[str, set[str]] = {}
+    for record in san_records:
+        san_by_hostname.setdefault(record["hostname"], []).append(record)
+        discovered_from = record.get("discovered_from")
+        if discovered_from:
+            sans_by_discovered_from.setdefault(
+                discovered_from, set()
+            ).add(record["hostname"])
+    san_hostnames = set(san_by_hostname)
 
     passive_hosts: set[str] = set()
     sources_by_host: dict[str, set[str]] = {}
@@ -438,14 +449,8 @@ def build_host_intelligence(
         )
 
         # SSL section: provenance as a SAN and/or SANs served by host.
-        provenance = [r for r in san_records if r["hostname"] == host]
-        sans_from_host = sorted(
-            {
-                r["hostname"]
-                for r in san_records
-                if r["discovered_from"] == host
-            }
-        )
+        provenance = san_by_hostname.get(host, [])
+        sans_from_host = sorted(sans_by_discovered_from.get(host, set()))
         ssl_section: Optional[dict[str, Any]] = None
         if provenance or sans_from_host:
             ssl_section = {}

@@ -27,13 +27,13 @@ Most recon wrappers stop at "here is a list of subdomains." ReconX carries the d
 
 ### Domain reconnaissance
 
-- **Three-source subdomain enumeration** — Subfinder, Assetfinder, and crt.sh Certificate Transparency logs are merged and deduplicated. One failing source produces a `PARTIAL` result instead of aborting the run.
+- **Three-source subdomain enumeration** — Subfinder, Assetfinder, and crt.sh Certificate Transparency logs run concurrently under a bounded worker pool and are merged/deduplicated in Python. One failing source produces a `PARTIAL` result instead of aborting the run.
 - **DNS analysis** — A/AAAA/CNAME resolution with failure classification (`NXDOMAIN`, `SERVFAIL`, `REFUSED`, `TIMEOUT`, `NO_ANSWER`, `OTHER`), apex `NS`/`MX`/`TXT`/`SOA`/`CAA` records, and wildcard DNS detection.
 - **Dangling CNAME detection** — every distinct CNAME target is resolved once, retried after transient failures, and only an `NXDOMAIN` target is treated as potentially dangling.
 - **Subdomain takeover checks** — Subzy fingerprint matching followed by independent, read-only HTTP(S) verification against 20 curated provider fingerprints.
-- **HTTP probing** — `httpx` in batches, collecting URL, status code, page title, and detected technologies.
-- **TLS certificate SAN harvesting** — SAN names are pulled from certificates served by live HTTPS hosts, with provenance and scope validation.
-- **Host intelligence** — one merged record per hostname combining discovery sources, DNS records, HTTP responses, technologies, and certificate data.
+- **HTTP probing** — `httpx` in configurable batches, collecting URL, status code, page title, and detected technologies.
+- **TLS certificate SAN harvesting** — SAN names are pulled from certificates served by live HTTPS hosts, with provenance and scope validation. Worker count and the number of certificates processed are bounded and configurable, harvesting can be disabled, and results from one failed certificate never discard the others.
+- **Host intelligence** — one merged record per hostname combining discovery sources, DNS records, HTTP responses, technologies, and certificate data. Certificate provenance is indexed once instead of rescanning every SAN per host.
 - **Interesting-host shortlist** — hosts with concrete review signals (auth walls, admin titles, redirects, legacy versions, certificate-only discoveries).
 - **Structured output** — raw tool output plus JSON artifacts and a run summary with per-module status and timing.
 
@@ -50,8 +50,8 @@ Most recon wrappers stop at "here is a list of subdomains." ReconX carries the d
 - **robots.txt intelligence** — Allow/Disallow/Sitemap/Crawl-delay parsing, duplicate and conflict diagnostics, and interesting-path tags. Rules are evidence, never vulnerability claims.
 - **Sitemap discovery** — conventional locations, `robots.txt` declarations, `urlset` and `sitemapindex` documents, nested indexes, gzip files, `lastmod`/`changefreq`/`priority`, deduplication and path clustering. DTDs and external entities are rejected.
 - **security.txt validation** — checks `/.well-known/security.txt` before `/security.txt`, validates required fields and expiration, and redacts contact values.
-- **Crawling** — a native, scope-checked breadth-first crawler plus optional [Katana](https://github.com/projectdiscovery/katana) enrichment. Neither engine executes JavaScript or submits forms.
-- **JavaScript collection** — external script tags, inline code, `modulepreload`, Katana/sitemap seeds, and static `import`/`require`/worker references, with page provenance and hashed/versioned filename detection.
+- **Crawling** — a native, scope-checked breadth-first crawler plus optional [Katana](https://github.com/projectdiscovery/katana) enrichment. When both run, they overlap under a split page budget and a halved Katana rate cap; neither engine can double the crawl. Neither engine executes JavaScript or submits forms.
+- **JavaScript collection** — external script tags, inline code, `modulepreload`, Katana/sitemap seeds, and static `import`/`require`/worker references, with page provenance and hashed/versioned filename detection. jsluice URL and secret extraction run concurrently over the same downloaded files.
 - **Endpoint and route extraction** — `fetch`, `axios`, XHR, jQuery, `sendBeacon`, WebSocket, configuration objects and route declarations; REST/GraphQL/WebSocket classification; unresolved dynamic values are marked.
 - **Secret indicators** — provider patterns plus context-aware heuristics with confidence scores. Values are redacted everywhere; public identifiers are labelled separately and credentials are never validated or used.
 - **Correlation** — page → script → endpoint/route/indicator relationships, including endpoints shared by multiple bundles.
@@ -102,7 +102,6 @@ ReconX is a Python CLI that orchestrates external reconnaissance tools.
 | `katana` | External binary | Additional URL discovery for web mode | Optional |
 | `jsluice` | External binary | Additional JavaScript URL/secret extraction | Optional |
 | `openssl` | System binary | Certificate SAN harvesting | Recommended |
-| `sort` | System utility | Merging/deduplicating results | Required on Unix-like systems |
 
 A missing binary is handled gracefully: the affected capability is skipped or reported as failed, and the remaining phases continue. Install the tools for complete results.
 
@@ -199,6 +198,16 @@ The target must be a bare domain name (no scheme, port, or path), for example `e
 | --- | --- |
 | `-d, --domain` | Target domain to scan (**required**) |
 | `-o, --output-dir` | Output root directory; the target domain is appended as a subdirectory (default: `output/`) |
+| `--clean` | Remove this target's existing output under the output root before scanning. Paths are validated; other targets are preserved. Off by default. |
+| `--sources` | Comma-separated passive sources: `subfinder`, `assetfinder`, `crtsh` (default: all). Sources run concurrently. |
+| `--dns-workers` | Concurrent DNS workers (default: `50`) |
+| `--dns-timeout` | Per-query DNS timeout in seconds (default: `3`) |
+| `--httpx-batch-size` | Hosts per httpx subprocess (default: `100`) |
+| `--httpx-timeout` | Per-batch httpx timeout in seconds (default: `600`) |
+| `--skip-cert-sans` | Skip TLS certificate SAN harvesting |
+| `--cert-san-workers` | Concurrent certificate workers (default: `20`) |
+| `--cert-san-limit` | Maximum certificates (hosts) processed; `0` means unlimited (default: `0`) |
+| `--version` | Print the version and exit |
 | `--skip-dns` | Skip DNS analysis and Subzy. HTTP probing still runs on the enumerated subdomains. |
 | `--skip-subzy` | Run DNS analysis but skip the Subzy fingerprint check. |
 | `--skip-active-takeover` | Run DNS analysis and Subzy but skip active takeover verification. Candidates are recorded as skipped. |
@@ -207,6 +216,10 @@ The target must be a bare domain name (no scheme, port, or path), for example `e
 | `--web-depth` | Crawl depth for the web phase (default: `2`). |
 | `--web-max-pages` | Maximum pages crawled in the web phase (default: `100`). |
 | `--web-max-js-files` | Maximum JavaScript files fetched in the web phase (default: `80`). |
+| `--web-timeout` | Per-request timeout for the web phase (default: `10`). |
+| `--web-delay` | Global delay between web requests (default: `0.5`). |
+| `--web-concurrency` | Concurrent web fetchers (default: `5`). |
+| `--web-max-sitemaps` | Maximum sitemap files in the web phase (default: `30`). |
 | `--web-no-katana` | Disable Katana enrichment in the web phase. |
 | `--web-no-jsluice` | Disable jsluice enrichment in the web phase. |
 
@@ -248,10 +261,11 @@ API mode is a separate subcommand. It performs discovery only: safe methods, no 
 | `--max-requests` | Maximum HTTP requests, including redirects (default: `100`) |
 | `--timeout` | Per-request timeout in seconds (default: `10`) |
 | `--delay` | Delay between requests in seconds (default: `0.5`) |
-| `--output` | Output directory or report file path (default: `output/<host>/api/`) |
+| `--output` | Output directory or report file path (default: `output/<host>/api/`); `-o` is an alias |
 | `--format` | `json`, `markdown`, or `both` (default: `both`) |
 | `--token-env` | Environment variable holding an authorized Bearer token (never printed) |
 | `--insecure` | Disable TLS verification (not recommended) |
+| `--version` | Print the version and exit |
 
 Examples:
 
@@ -310,9 +324,10 @@ A bare domain expands to the apex plus subdomains over `http` and `https`, on an
 | `--no-subdomains` | Restrict scope to the exact target host |
 | `--no-katana` | Use only the native crawler |
 | `--no-jsluice` | Use only the native JavaScript analyzers |
-| `--output` | Output directory or report file path (default: `output/<host>/web/`) |
+| `--output` | Output directory or report file path (default: `output/<host>/web/`); `-o` is an alias |
 | `--format` | `json`, `markdown`, or `both` (default: `both`) |
 | `--insecure` | Disable TLS verification (not recommended) |
+| `--version` | Print the version and exit |
 
 Examples:
 
@@ -341,8 +356,8 @@ The command exits `0` when the scan completes, `1` when the overall status is `F
 - **Private destinations are blocked.** Subdomains that resolve to loopback, link-local, or private addresses are refused, so a name cannot be used as an SSRF pivot. Only an explicitly provided private target is reachable.
 - **Every redirect hop is validated.** A redirect that leaves scope is blocked and recorded, never followed.
 - **Safe methods only.** The shared client refuses anything except `GET`/`HEAD`. Forms are not submitted, credentials are not guessed, and JavaScript is never executed.
-- **Requests are bounded.** The budget is a hard cap. Response size, timeout, delay, concurrency and page/JS/sitemap limits are all enforced; URLs are deduplicated before fetching.
-- **External tools are untrusted.** Katana output is re-validated against scope and out-of-scope URLs are dropped. jsluice runs under a timeout, and its JSONL is parsed defensively. Missing binaries are reported as unavailable, not installed automatically.
+- **Requests are bounded and paced.** The budget is a hard cap. Response size, timeout, delay, concurrency and page/JS/sitemap limits are all enforced; URLs are deduplicated before fetching. Web fetchers share one reservation-based global pacer, so `--delay` is a target-level rate limit rather than a per-thread one.
+- **External tools are untrusted.** Katana output is re-validated against scope and out-of-scope URLs are dropped. jsluice runs under a timeout with its URL and secret operations bounded to two concurrent processes, and its JSONL is parsed defensively. Missing binaries are reported as unavailable, not installed automatically.
 - **Secrets are evidence only.** Values and security.txt contacts are redacted before they reach findings, logs or reports. No credential is authenticated, validated against a provider, or used to access anything.
 - **No exploitation.** Findings are evidence collected from public resources. No vulnerability is claimed and no intrusive action is attempted.
 
@@ -394,6 +409,21 @@ output/
 ```
 
 Passing a file path to `--output` writes that exact report file; passing a directory writes the report files inside it.
+
+All JSON artifacts are written with 2-space indentation, including `run_summary.json`.
+
+### Artifact manifest
+
+`run_summary.json` contains an `artifacts` list. Each entry has a path relative to the scan output root and a status:
+
+| Status | Meaning |
+| --- | --- |
+| `generated` | The file exists and belongs to this run |
+| `failed` | The owning module failed; any file is not current output |
+| `skipped` | The owning module did not run in this scan |
+| `unavailable` | The module ran but the optional artifact was not produced (missing tool, no input, ...) |
+
+HTTP artifacts from a failed HTTPX phase are deleted rather than left behind, so a previous scan's `httpx.json`, `live_hosts.txt` or certificate files can never appear as current results. The `web/` directory is only created when web mode is enabled.
 
 Standalone `python -m reconx web` writes the same report set, by default under `output/<host>/web/`. When Markdown is enabled, `katana_report.md` and `jsluice_report.md` are written beside `web_report.md`, even if a tool was disabled or is not installed, so the tool status for the run is always explicit. With a single-file `--output path/report.md`, the tool reports become `report-katana.md` and `report-jsluice.md`.
 
@@ -448,6 +478,7 @@ A module that started but never finished is reported as `PARTIAL`, never as succ
 - **Wildcard DNS is surfaced.** When random subdomains resolve, the summary warns that host counts may be inflated.
 - **API inventory is reconciled with reality.** A documented endpoint that returns `404` is recorded as `DOCUMENTED_BUT_404` and is not presented as confirmed.
 - **Soft-404s do not inflate the API inventory.** Black-box probing establishes a baseline from a random nonexistent path, and candidates indistinguishable from that baseline are discarded.
+- **Concurrency is always bounded.** Source enumeration, DNS workers, certificate workers, crawlers, web fetchers and jsluice operations each have an explicit cap; local CPU work is parallelized without consuming target request capacity.
 
 ## Testing
 
@@ -457,7 +488,9 @@ The test suite uses only the Python standard library (`unittest`):
 python -m unittest discover -s tests -v
 ```
 
-All 187 tests pass. No third-party network traffic is generated; integration tests use a real HTTP socket bound to `127.0.0.1`.
+All 235 tests pass. No third-party network traffic is generated; integration tests use a real HTTP socket bound to `127.0.0.1`.
+
+Offline before/after measurements for the concurrency work are in [BENCHMARKS.md](BENCHMARKS.md).
 
 The web test suites cover:
 
@@ -473,7 +506,8 @@ The web test suites cover:
 .
 ├── reconx/
 │   ├── __main__.py              # CLI entry point and domain pipeline orchestration
-│   ├── config.py                # output root, API-mode and web-mode defaults
+│   ├── config.py                # output root and pipeline defaults
+│   ├── domain_report.py         # domain run summary assembly and terminal report
 │   ├── modules/
 │   │   ├── subdomains.py        # subfinder, assetfinder, crt.sh
 │   │   ├── dns_analysis.py      # resolution, apex records, wildcard, CNAME inspection
@@ -497,17 +531,18 @@ The web test suites cover:
 │   │       ├── discovery/       # stage wrappers and report payload builders
 │   │       └── js/              # JS collection, endpoints, routes, secrets, jsluice, correlation
 │   └── utils/
+│       ├── argparse_types.py    # shared numeric CLI validators
 │       ├── execution_status.py  # per-module status tracking
 │       ├── intelligence.py      # host merge, technologies, signals
-│       ├── output_manager.py    # on-disk layout
+│       ├── output_manager.py    # on-disk layout and safe target cleaning
+│       ├── progress_ui.py       # shared Rich stage progress and logging
 │       └── validator.py         # target validation
+├── benchmarks/
+│   └── benchmark_core.py        # offline before/after harness
 ├── tests/
-│   ├── test_web_assets.py
-│   ├── test_js_mining.py
-│   ├── test_web_safety.py
-│   ├── test_web_reporting.py
-│   └── test_web_integration.py
+│   └── ...                      # unittest suites for domain, API and web pipelines
 ├── requirements.txt
+├── BENCHMARKS.md
 └── README.md
 ```
 
@@ -517,7 +552,7 @@ Created for web asset discovery and JavaScript mining:
 
 | Path | Responsibility |
 | --- | --- |
-| `reconx/modules/web/cli.py` | `reconx web` argument parser, Rich progress UI, banner and summary |
+| `reconx/modules/web/cli.py` | `reconx web` argument parser, banner and summary (progress rendering via `utils/progress_ui.py`) |
 | `reconx/modules/web/orchestrator.py` | Pipeline coordination, stage statuses, overall status and report build |
 | `reconx/modules/web/scope.py` | Scope expansion, private-address/SSRF refusal, redirect validation |
 | `reconx/modules/web/urls.py` | URL normalization, path/tag classification, query/secret redaction |
@@ -556,6 +591,8 @@ Existing files modified:
 - Web discovery is static: it cannot execute JavaScript, so runtime-generated URLs and client-side-only routes may be missed or marked `dynamic`/`unresolved`.
 - Secret detection is heuristic. Values are redacted before reporting and are never validated against a provider, so both false positives and false negatives are possible.
 - jsluice and Katana are optional. Their coverage differs from the native engines, and a missing binary degrades gracefully instead of being installed automatically.
+- Katana runs as a separate process and cannot share the Python HTTP client's token bucket. When both crawlers overlap, the page budget is split and Katana's own `-rl` limit is halved; that flag is the enforced limiter for its side.
+- Certificate SAN harvesting processes certificates, not SAN entries. `--cert-san-limit 0` keeps the previous unlimited behavior; a positive limit marks the certificate phase `PARTIAL` when it truncates work.
 - robots.txt is parsed as intelligence and is not treated as an authorization boundary. Only explicit target scope, the request budget and the crawl limits constrain requests.
 - Certificate SAN harvesting connects to port `443` with `openssl s_client`; hosts serving certificates on other ports are not covered.
 - ReconX does not exploit findings. It is a reconnaissance and discovery tool, not a vulnerability scanner.

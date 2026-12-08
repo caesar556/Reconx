@@ -8,7 +8,6 @@ colored summary. Core discovery never imports Rich.
 from __future__ import annotations
 
 import argparse
-import collections
 import logging
 import os
 import re
@@ -17,17 +16,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 from rich.console import Console
-from rich.logging import RichHandler
 from rich.markup import escape
-from rich.progress import (
-    BarColumn,
-    MofNCompleteColumn,
-    Progress,
-    SpinnerColumn,
-    TextColumn,
-    TimeElapsedColumn,
-)
 
+from reconx import __version__
 from reconx.config import (
     API_DEFAULT_DELAY,
     API_DEFAULT_MAX_REQUESTS,
@@ -36,7 +27,14 @@ from reconx.config import (
 )
 from reconx.modules.api.orchestrator import run_api_discovery
 from reconx.modules.api.scope import ApiScope, ScopeError
+from reconx.utils.argparse_types import bounded_float, bounded_int
 from reconx.utils.execution_status import ModuleExecutionTracker
+from reconx.utils.output_manager import target_section_dir
+from reconx.utils.progress_ui import (
+    STATUS_STYLES,
+    StageProgressUI,
+    configure_rich_logging,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,19 +48,7 @@ _STAGE_LABELS = {
     "reporting": "Reports",
 }
 
-_STATUS_STYLES = {
-    "COMPLETED": "bold green",
-    "PARTIAL": "bold yellow",
-    "FAILED": "bold red",
-    "SKIPPED": "dim",
-}
-
-_STATUS_MARKERS = {
-    "COMPLETED": ("✓", "green"),
-    "PARTIAL": ("!", "yellow"),
-    "FAILED": ("✗", "red"),
-    "SKIPPED": ("-", "dim"),
-}
+_STATUS_STYLES = STATUS_STYLES
 
 _RESULT_STYLES = {
     "OK": "green",
@@ -95,10 +81,6 @@ def _status_style(status: Any) -> str:
     return _STATUS_STYLES.get(str(status or ""), "white")
 
 
-def _truncate(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[: limit - 3] + "..."
-
-
 def build_api_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="reconx api",
@@ -111,17 +93,28 @@ def build_api_parser() -> argparse.ArgumentParser:
                         help="Local OpenAPI/Swagger JSON or YAML file")
     parser.add_argument("--postman", dest="postman", default=None,
                         help="Local Postman Collection v2.x JSON file")
-    parser.add_argument("--max-requests", type=int,
+    parser.add_argument("--max-requests", type=bounded_int(
+                            1, 1_000_000, "max-requests"),
                         default=API_DEFAULT_MAX_REQUESTS,
                         help="Maximum HTTP requests "
                              f"(default: {API_DEFAULT_MAX_REQUESTS})")
-    parser.add_argument("--timeout", type=float, default=API_DEFAULT_TIMEOUT,
+    parser.add_argument("--timeout", type=bounded_float(
+                            0.1, 600.0, "timeout"),
+                        default=API_DEFAULT_TIMEOUT,
                         help="Per-request timeout seconds "
                              f"(default: {API_DEFAULT_TIMEOUT:g})")
-    parser.add_argument("--delay", type=float, default=API_DEFAULT_DELAY,
+    parser.add_argument("--delay", type=bounded_float(
+                            0.0, 3600.0, "delay"),
+                        default=API_DEFAULT_DELAY,
                         help="Delay between requests seconds "
                              f"(default: {API_DEFAULT_DELAY:g})")
-    parser.add_argument("--output", default=None,
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+        help="Show the ReconX version and exit",
+    )
+    parser.add_argument("-o", "--output", default=None,
                         help="Output directory or report file path "
                              "(default: output/<host>/api/)")
     parser.add_argument("--format", choices=("json", "markdown", "both"),
@@ -139,105 +132,24 @@ def _default_output(base_url: str) -> Path:
     # Hostnames are normally safe, but a malformed target must never
     # turn the default output path into a traversal ("." or "..").
     host = re.sub(r"[^A-Za-z0-9._-]", "_", host).strip(".") or "target"
-    return Path("output") / host / "api"
+    return target_section_dir("api", host)
 
 
-class _ApiProgressUI:
-    """Render orchestrator progress events with Rich.
-
-    Events are plain dicts (``stage_start`` / ``progress`` /
-    ``stage_end``); every visual decision stays in this class so the
-    discovery pipeline remains UI-agnostic and unit-testable.
-    """
+class _ApiProgressUI(StageProgressUI):
+    """API rendering: stage labels plus styled per-request results."""
 
     def __init__(self, target_console: Console) -> None:
-        self.progress = Progress(
-            SpinnerColumn(style="cyan"),
-            TextColumn("{task.description}"),
-            BarColumn(bar_width=24, complete_style="cyan",
-                      finished_style="green", pulse_style="cyan"),
-            MofNCompleteColumn(),
-            TextColumn("{task.fields[detail]}", style="dim", markup=True),
-            TimeElapsedColumn(),
-            console=target_console,
+        super().__init__(
+            target_console,
+            stage_labels=_STAGE_LABELS,
+            bar_width=24,
+            detail_limit=48,
+            track_results=True,
         )
-        self._tasks: dict[str, Any] = {}
-        self._totals: dict[str, int] = {}
-        self._completed: dict[str, int] = {}
-        self.results: collections.Counter[str] = collections.Counter()
 
-    def __enter__(self) -> "_ApiProgressUI":
-        self.progress.__enter__()
-        return self
-
-    def __exit__(self, *exc_info: Any) -> Any:
-        return self.progress.__exit__(*exc_info)
-
-    def handle(self, event: dict[str, Any]) -> None:
-        """Progress callback fed to ``run_api_discovery``."""
-        if not isinstance(event, dict):
-            return
-        stage = str(event.get("stage") or "")
-        kind = event.get("event")
-        if kind == "stage_start":
-            self._start(stage, event.get("total"))
-        elif kind == "progress":
-            self._advance(stage, event)
-        elif kind == "stage_end":
-            self._finish(stage, event)
-
-    def _start(self, stage: str, total: Any) -> None:
-        label = _STAGE_LABELS.get(stage, stage or "Stage")
-        try:
-            total_value = int(total or 0)
-        except (TypeError, ValueError):
-            total_value = 0
-        self._tasks[stage] = self.progress.add_task(
-            f"[bold cyan]{label}[/]", total=total_value, detail="")
-        self._totals[stage] = total_value
-        self._completed[stage] = 0
-
-    def _advance(self, stage: str, event: dict[str, Any]) -> None:
-        task_id = self._tasks.get(stage)
-        if task_id is None:
-            self._start(stage, event.get("total"))
-            task_id = self._tasks[stage]
-        try:
-            total = int(event.get("total") or self._totals.get(stage) or 0)
-            completed = int(event.get("completed") or 0)
-        except (TypeError, ValueError):
-            return
-        self._totals[stage] = total
-        self._completed[stage] = completed
-        detail = escape(_truncate(str(event.get("detail") or ""), 48))
-        result = event.get("result")
-        if result:
-            result_text = str(result)
-            self.results[result_text] += 1
-            tag = f"[{_result_style(result_text)}]{escape(result_text)}[/]"
-            detail = f"{detail} {tag}" if detail else tag
-        self.progress.update(task_id, total=total, completed=completed,
-                             detail=detail)
-
-    def _finish(self, stage: str, event: dict[str, Any]) -> None:
-        # Replace the live row with a permanent, truthful outcome line:
-        # a stage stopped by the budget or a rate limit must not end on
-        # a visually "full" bar.
-        task_id = self._tasks.pop(stage, None)
-        if task_id is not None:
-            self.progress.update(task_id, visible=False)
-        status = str(event.get("status") or "COMPLETED")
-        label = _STAGE_LABELS.get(stage, stage or "Stage")
-        marker, marker_style = _STATUS_MARKERS.get(status, ("-", "white"))
-        completed = self._completed.get(stage, 0)
-        planned = self._totals.get(stage) or 0
-        count = f"{completed}/{planned}" if planned else str(completed)
-        line = (f"[{marker_style}]{marker}[/] [bold]{label}[/] "
-                f"[{_status_style(status)}]{status}[/] [dim]({count})[/]")
-        detail = str(event.get("detail") or "")
-        if detail:
-            line += f" [dim]- {escape(_truncate(detail, 72))}[/]"
-        self.progress.console.print(line, soft_wrap=True)
+    def render_result(self, result: str, detail: str) -> str:
+        tag = f"[{_result_style(result)}]{escape(result)}[/]"
+        return f"{detail} {tag}" if detail else tag
 
 
 def _print_banner(target: ApiScope, output: Path, args: Any) -> None:
@@ -292,19 +204,7 @@ def run_api_cli(argv: list[str] | None = None) -> int:
 
     try:
         with ui:
-            # Route logs through Rich's live console so lines appear
-            # above the progress display instead of corrupting it.
-            logging.basicConfig(
-                level=logging.INFO,
-                format="%(message)s",
-                datefmt="[%X]",
-                handlers=[
-                    RichHandler(console=ui.progress.console,
-                                rich_tracebacks=True,
-                                show_path=False),
-                ],
-                force=True,
-            )
+            configure_rich_logging(ui.progress.console)
             report = run_api_discovery(
                 scope.base_url, spec_path=args.spec, postman_path=args.postman,
                 max_requests=args.max_requests, timeout=args.timeout,

@@ -36,6 +36,11 @@ _METHOD_CONTEXT = re.compile(
     r"""(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']""",
     re.IGNORECASE,
 )
+_METHOD_KEY = re.compile(r"\bmethod\s*:", re.IGNORECASE)
+_HTTP_METHODS = frozenset(
+    {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+)
+UNKNOWN_METHOD = "UNKNOWN"
 
 NAMESPACE_HOSTS = {
     "www.w3.org", "w3.org", "schema.org", "json-schema.org",
@@ -103,17 +108,89 @@ _CONFIG_PATTERN = re.compile(
 )
 
 
-def _method_near(text: str, start: int, end: Optional[int] = None,
-                 window: int = 220) -> Optional[str]:
-    """Find an explicit ``method: "X"`` in the call or just before it."""
-    if end is not None:
-        after = text[end:end + window]
-        matches = _METHOD_CONTEXT.findall(after)
-        if matches:
-            return matches[0].upper()
-    context = text[max(0, start - window):start]
-    matches = _METHOD_CONTEXT.findall(context)
-    return matches[-1].upper() if matches else None
+def _find_matching(
+    text: str, start: int, open_char: str, close_char: str
+) -> int | None:
+    """Index of the delimiter matching ``text[start]``, or None.
+
+    Quotes (including template literals) are honoured so parentheses or
+    braces inside strings do not end the scan early.
+    """
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    index = start
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in "\"'`":
+            quote = char
+        elif char == open_char:
+            depth += 1
+        elif char == close_char:
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def _method_in_call(text: str, match: Any) -> str:
+    """HTTP method for one call site, from that call's own arguments.
+
+    ``fetch(url)`` defaults to GET; ``fetch(url, {method: ...})`` uses the
+    literal method when statically known.  A non-literal method value is
+    UNKNOWN -- never a default and never a neighbour's method.
+    """
+    open_index = text.find("(", match.start(), match.end())
+    if open_index == -1:
+        return UNKNOWN_METHOD
+    close_index = _find_matching(text, open_index, "(", ")")
+    if close_index is None:
+        return UNKNOWN_METHOD
+    arguments = text[match.end():close_index]
+    if _METHOD_KEY.search(arguments):
+        found = _METHOD_CONTEXT.search(arguments)
+        return found.group(1).upper() if found else UNKNOWN_METHOD
+    return "GET"
+
+
+def _method_from_enclosing_object(text: str, position: int) -> str:
+    """Literal method declared in the same object literal, if any.
+
+    The enclosing braces are found by balancing delimiters, so a method
+    from a previous, already-closed object is never inherited.  A
+    statement separator between the opening brace and the value means
+    the brace is a block/function body, not a config object.
+    """
+    depth = 0
+    open_index: int | None = None
+    index = position - 1
+    while index >= 0:
+        char = text[index]
+        if char == "}":
+            depth += 1
+        elif char == "{":
+            if depth == 0:
+                open_index = index
+                break
+            depth -= 1
+        index -= 1
+    if open_index is None:
+        return UNKNOWN_METHOD
+    close_index = _find_matching(text, open_index, "{", "}")
+    if close_index is None or not open_index < position < close_index:
+        return UNKNOWN_METHOD
+    if ";" in text[open_index:position]:
+        return UNKNOWN_METHOD
+    found = _METHOD_CONTEXT.search(text[open_index:close_index + 1])
+    return found.group(1).upper() if found else UNKNOWN_METHOD
 
 
 def _is_dynamic(value: str, text: str, end: int) -> tuple[bool, list[str]]:
@@ -246,8 +323,13 @@ def _merge_occurrence(
         "discovery_method": "js_static",
         "confidence": confidence,
         "context": context,
-        "method": method,
+        "method": method or UNKNOWN_METHOD,
     }
+    known_method = (
+        method.upper()
+        if isinstance(method, str) and method.upper() in _HTTP_METHODS
+        else None
+    )
     existing = store.get(key)
     if existing is None:
         existing = {
@@ -256,7 +338,7 @@ def _merge_occurrence(
             "url": url,
             "key": key,
             "kind": kind,
-            "methods": [method] if method else [],
+            "methods": [known_method] if known_method else [],
             "confidence": confidence,
             "resolved": not dynamic,
             "dynamic": dynamic,
@@ -273,8 +355,8 @@ def _merge_occurrence(
         store[key] = existing
         return
 
-    if method and method not in existing["methods"]:
-        existing["methods"].append(method)
+    if known_method and known_method not in existing["methods"]:
+        existing["methods"].append(known_method)
     existing["occurrences"].append(occurrence)
     existing["parameters"] = sorted(
         set(existing["parameters"]) | set(parameters)
@@ -317,9 +399,7 @@ def extract_endpoints(
                     method = "GET"
             else:
                 if pattern.get("method_after"):
-                    method = _method_near(
-                        text, match.start(), match.end()
-                    )
+                    method = _method_in_call(text, match)
                 if method is None:
                     method = pattern.get("default_method")
             if not _looks_like_endpoint(value):
@@ -348,7 +428,7 @@ def extract_endpoints(
         if not _looks_like_endpoint(value):
             continue
         is_base = any(token in key for token in ("base", "api", "endpoint"))
-        method = _method_near(text, match.start())
+        method = _method_from_enclosing_object(text, match.start())
         if not is_base and not _api_like(value) and not method:
             continue
         dynamic, parameters = _is_dynamic(value, text, match.end())
@@ -369,8 +449,8 @@ def extract_endpoints(
         value = match.group(2)
         if not _looks_like_endpoint(value):
             continue
-        method = _method_near(text, match.start())
-        if not _api_like(value) and not method:
+        method = _method_from_enclosing_object(text, match.start())
+        if not _api_like(value) and method == UNKNOWN_METHOD:
             continue
         dynamic, parameters = _is_dynamic(value, text, match.end())
         _merge_occurrence(

@@ -91,18 +91,6 @@ def dedupe_findings(findings: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(merged.values())
 
 
-def limit_findings(findings: list[dict[str, Any]], limit: int) -> tuple:
-    """Return ``(kept, truncated_count)`` without mutating the input."""
-    if limit <= 0 or len(findings) <= limit:
-        return findings, 0
-    return findings[:limit], len(findings) - limit
-
-
-def filter_findings(findings: Iterable[dict[str, Any]],
-                    finding_type: str) -> list[dict[str, Any]]:
-    return [f for f in findings if f.get("type") == finding_type]
-
-
 def count_by_confidence(findings: Iterable[dict[str, Any]]) -> dict[str, int]:
     counts = {level: 0 for level in CONFIDENCE_LEVELS}
     for finding in findings:
@@ -110,13 +98,3 @@ def count_by_confidence(findings: Iterable[dict[str, Any]]) -> dict[str, int]:
         if level in counts:
             counts[level] += 1
     return counts
-
-
-def unique_values(findings: Iterable[dict[str, Any]],
-                  finding_type: str) -> list[str]:
-    values = {
-        str(f.get("value"))
-        for f in findings
-        if f.get("type") == finding_type and f.get("value")
-    }
-    return sorted(values)
