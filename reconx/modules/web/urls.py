@@ -60,6 +60,45 @@ _SENSITIVE_EXTENSIONS = (
 )
 
 
+_CSP_HOST = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$"
+)
+_CSP_IGNORED = {
+    "self", "none", "unsafe-inline", "unsafe-eval", "strict-dynamic",
+    "unsafe-hashes", "report-sample", "wasm-unsafe-eval",
+}
+
+
+def extract_csp_hosts(header: Optional[str]) -> list[str]:
+    """Hostnames referenced by a Content-Security-Policy header.
+
+    CSP often names internal or non-public services (``connect-src``,
+    ``script-src``) that never appear in DNS enumeration.  Returns bare
+    lowercase hostnames, in first-seen order, with wildcards stripped.
+    """
+    if not isinstance(header, str) or not header.strip():
+        return []
+    hosts: list[str] = []
+    for token in re.split(r"[;\s]+", header):
+        token = token.strip().strip("'\"").lower()
+        if not token or token in _CSP_IGNORED:
+            continue
+        if "://" in token:
+            token = token.split("://", 1)[1]
+        elif token.startswith("//"):
+            token = token[2:]
+        token = token.split("/", 1)[0].split("?", 1)[0]
+        if token.startswith("*."):
+            token = token[2:]
+        if ":" in token:
+            token = token.split(":", 1)[0]
+        if not _CSP_HOST.match(token):
+            continue
+        if token not in hosts:
+            hosts.append(token)
+    return hosts
+
+
 def has_ambiguous_path(path: Optional[str]) -> bool:
     if not isinstance(path, str):
         return False

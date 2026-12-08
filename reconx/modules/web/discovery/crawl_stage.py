@@ -60,19 +60,25 @@ def run_crawl_stage(
             detail = "no page could be fetched"
         elif result.get("partial") or failures:
             status = "PARTIAL"
+            katana = result.get("katana") or {}
             if native.get("budget_exhausted") or client.budget_exhausted:
                 detail = "request budget exhausted"
-            elif (result.get("katana") or {}).get("partial"):
-                detail = "Katana crawl was partial"
+            elif katana.get("partial"):
+                detail = (
+                    f"Katana crawl was partial: {katana.get('url_count', 0)} "
+                    f"URL(s) kept"
+                )
+                if katana.get("timed_out"):
+                    detail += " (wall-clock limit)"
+                elif katana.get("error"):
+                    detail += f" ({katana.get('error')})"
             else:
                 detail = f"{len(failures)} page fetch(es) failed"
+        # The katana error is already part of ``failures``; recording it
+        # here again would duplicate it in the report.
         for failure in failures[:50]:
             record_error(errors, "web_crawl", failure.get("error"),
                          failure.get("detail") or failure.get("url"))
-        katana = result.get("katana") or {}
-        if katana.get("error") and katana.get("error") != "KATANA_NOT_FOUND":
-            record_error(errors, "web_crawl", katana.get("error"),
-                         katana.get("detail"))
     except Exception as error:
         status = "FAILED"
         detail = str(error)
@@ -93,6 +99,8 @@ def javascript_seed_urls(crawl_result: dict[str, Any],
             extra.append({
                 "url": item.get("url"),
                 "discovery_method": "katana",
+                # Katana records the page/script that linked the URL.
+                "source_url": item.get("source"),
             })
     for entry in sitemap_entries or []:
         if entry.get("kind") == "asset" and is_javascript_url(
@@ -101,5 +109,6 @@ def javascript_seed_urls(crawl_result: dict[str, Any],
             extra.append({
                 "url": entry.get("url"),
                 "discovery_method": "sitemap",
+                "source_url": entry.get("discovered_from"),
             })
     return extra

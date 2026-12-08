@@ -130,7 +130,7 @@ def run_web_discovery(
     crawl = run_crawl_stage(
         client, scope, seed_urls,
         depth=depth,
-        max_pages=max_pages,
+        max_pages=_crawl_page_budget(client, max_pages, max_js_files),
         concurrency=concurrency,
         timeout=timeout,
         use_katana=use_katana,
@@ -205,11 +205,15 @@ def run_web_discovery(
         robots, findings, findings_truncated,
     )
 
-    track_status(
-        tracker, "web_discovery", overall,
-        "partial: some sources failed or were skipped"
-        if overall == "PARTIAL" else None,
-    )
+    overall_detail = _overall_detail(overall, statuses, {
+        "robots": robots.get("detail"),
+        "sitemaps": sitemaps.get("detail"),
+        "security_txt": security.get("detail"),
+        "crawl": crawl.get("detail"),
+        "javascript": javascript.get("detail"),
+        "correlation": correlation.get("detail"),
+    })
+    track_status(tracker, "web_discovery", overall, overall_detail)
     modules = tracker.to_dict() if tracker is not None else {}
     javascript_summary = javascript.get("jsluice_summary") or {}
     report = build_web_report(
@@ -324,6 +328,36 @@ def _overall_status(statuses: dict[str, str], has_endpoints: bool,
     return "COMPLETED"
 
 
+def _overall_detail(overall: str, statuses: dict[str, str],
+                    details: dict[str, Any]) -> Optional[str]:
+    """Name the stages that degraded an overall PARTIAL/FAILED result."""
+    if overall == "COMPLETED":
+        return None
+    problems = []
+    for stage, status in statuses.items():
+        if status not in ("PARTIAL", "FAILED"):
+            continue
+        detail = details.get(stage)
+        label = f"{stage} [{status}]"
+        problems.append(f"{label}: {detail}" if detail else label)
+    prefix = "partial" if overall == "PARTIAL" else "failed"
+    return f"{prefix}: " + "; ".join(problems) if problems else prefix
+
+
+def _crawl_page_budget(client: Any, max_pages: int,
+                       max_js_files: int) -> int:
+    """Reserve request budget for JavaScript before the crawl spends it.
+
+    JavaScript analysis is the part of the pipeline that produces
+    endpoints and secrets, so a crawl must not exhaust the shared
+    budget first.  Half of what is left is reserved, capped at the
+    configured JS file budget.
+    """
+    remaining = max(0, int(client.max_requests) - int(client.request_count))
+    js_reserve = min(max(0, int(max_js_files)), max(0, remaining // 2))
+    return max(1, min(int(max_pages), remaining - js_reserve))
+
+
 def _summary(
     client: Any,
     pages: list[dict[str, Any]],
@@ -338,13 +372,30 @@ def _summary(
 ) -> dict[str, Any]:
     stats = javascript.get("collection", {}).get("stats") or {}
     endpoints = javascript.get("endpoints") or []
+    actionable = [
+        endpoint for endpoint in endpoints
+        if (endpoint.get("category") or "api")
+        not in ("content", "framework_internal", "static")
+    ]
     security_summary = summarize_security_txt(security_result)
     return {
         "pages": len(pages),
         "pages_failed": len(crawl_result.get("failures") or []),
         "javascript_resources": stats.get("total", 0),
         "javascript_analyzed": stats.get("analyzed", 0),
-        "endpoints": len(endpoints),
+        "javascript_failed": stats.get("failed", 0),
+        "javascript_not_javascript": stats.get("not_javascript", 0),
+        "javascript_budget_skipped": stats.get("budget_skipped", 0),
+        "endpoints": len(actionable),
+        "endpoints_all": len(endpoints),
+        "endpoints_content": sum(
+            1 for endpoint in endpoints
+            if endpoint.get("category") == "content"
+        ),
+        "endpoints_framework_internal": sum(
+            1 for endpoint in endpoints
+            if endpoint.get("category") == "framework_internal"
+        ),
         "endpoints_high_confidence": sum(
             1 for endpoint in endpoints
             if endpoint.get("confidence") == "high"

@@ -117,6 +117,10 @@ def run_sitemaps_stage(
             progress_callback=progress_callback,
         )
         failures = result.get("failures") or []
+        reasons = result.get("failure_reasons") or {}
+        reason_text = ", ".join(
+            f"{reason} x{count}" for reason, count in sorted(reasons.items())
+        )
         if result.get("out_of_scope"):
             record_error(
                 errors, "web_sitemaps", "OUT_OF_SCOPE",
@@ -125,13 +129,16 @@ def run_sitemaps_stage(
         if failures and not result.get("files"):
             status = "FAILED"
             detail = "all sitemap requests failed"
+            if reason_text:
+                detail += f": {reason_text}"
         elif failures or result.get("skipped_budget"):
             status = "PARTIAL"
-            detail = (
-                "request budget exhausted"
-                if result.get("skipped_budget")
-                else f"{len(failures)} sitemap request(s) failed"
-            )
+            if result.get("skipped_budget"):
+                detail = "request budget exhausted"
+            else:
+                detail = f"{len(failures)} sitemap request(s) failed"
+                if reason_text:
+                    detail += f": {reason_text}"
         for failure in failures:
             record_error(
                 errors, "web_sitemaps", failure.get("error"),

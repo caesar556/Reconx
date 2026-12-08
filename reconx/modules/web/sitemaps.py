@@ -22,6 +22,7 @@ from reconx.modules.web.urls import (
     is_javascript_url,
     is_static_asset,
     normalize_url,
+    origin_of,
     path_confidence,
     path_pattern,
     url_path,
@@ -38,9 +39,19 @@ _UNSAFE_XML = ("<!doctype", "<!entity")
 class SitemapError(ValueError):
     """Raised for a malformed or unsafe sitemap document."""
 
+    reason = "NOT_A_SITEMAP"
+
 
 class UnsafeXmlError(SitemapError):
     """Raised when a document contains a DTD or entity declaration."""
+
+    reason = "UNSAFE_XML"
+
+
+class HtmlNotSitemapError(SitemapError):
+    """Raised when an HTML page is served where a sitemap was expected."""
+
+    reason = "HTML_NOT_SITEMAP"
 
 
 def conventional_sitemap_urls(origin: str) -> list[str]:
@@ -54,12 +65,25 @@ def conventional_sitemap_urls(origin: str) -> list[str]:
     ]
 
 
+_HTML_PREFIXES = (b"<!doctype html", b"<html")
+
+
+def _looks_like_html(raw: bytes) -> bool:
+    return raw[:512].lstrip().lower().startswith(_HTML_PREFIXES)
+
+
 def _decode_body(body: bytes, source_url: str) -> str:
     if not isinstance(body, (bytes, bytearray)):
         raise SitemapError("empty sitemap body")
     raw = bytes(body)
     if len(raw) > MAX_XML_BYTES:
         raw = raw[:MAX_XML_BYTES]
+    # Sniff HTML before gzip/DTD handling: an HTML page must be reported
+    # as "not a sitemap", never as an unsafe XML document.
+    if _looks_like_html(raw):
+        raise HtmlNotSitemapError(
+            "response is an HTML page, not a sitemap"
+        )
     path = urlsplit(source_url).path.lower()
     looks_gzip = raw[:2] == b"\x1f\x8b" or path.endswith(".gz")
     if looks_gzip:
@@ -72,6 +96,10 @@ def _decode_body(body: bytes, source_url: str) -> str:
             raise SitemapError(f"invalid gzip sitemap: {exc}") from exc
         if len(raw) > MAX_XML_BYTES:
             raw = raw[:MAX_XML_BYTES]
+        if _looks_like_html(raw):
+            raise HtmlNotSitemapError(
+                "gzip sitemap URL served an HTML page"
+            )
     return raw.decode("utf-8", errors="replace").lstrip("\ufeff")
 
 
@@ -186,6 +214,7 @@ def classify_sitemap_url(entry: dict[str, Any]) -> dict[str, Any]:
         "lastmod": entry.get("lastmod"),
         "changefreq": entry.get("changefreq"),
         "priority": entry.get("priority"),
+        "discovered_from": entry.get("discovered_from"),
     }
 
 
@@ -241,26 +270,56 @@ def discover_sitemaps(
     """Fetch robots-declared and conventional sitemaps, including nests."""
     queue: list[tuple[str, int, Optional[str]]] = []
     queued: set[str] = set()
+    # Same host+path over http and https is one logical probe; the https
+    # variant (or a robots declaration) wins.
+    queued_keys: set[tuple[str, str]] = set()
+
+    def _queue_key(url: str) -> tuple[str, str]:
+        parsed = urlsplit(url)
+        return (parsed.hostname or "", parsed.path or "/")
+
     for declared in robots_sitemaps or []:
         normalized = normalize_url(declared)
         if normalized and normalized not in queued:
             queue.append((normalized, 0, "robots.txt"))
             queued.add(normalized)
+            queued_keys.add(_queue_key(normalized))
     for origin in origins:
         for candidate in conventional_sitemap_urls(origin):
             normalized = normalize_url(candidate)
-            if normalized and normalized not in queued:
-                queue.append((normalized, 0, "conventional"))
-                queued.add(normalized)
+            if not normalized or normalized in queued:
+                continue
+            if _queue_key(normalized) in queued_keys:
+                continue
+            queue.append((normalized, 0, "conventional"))
+            queued.add(normalized)
+            queued_keys.add(_queue_key(normalized))
 
     files: list[dict[str, Any]] = []
     attempts: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
+    failure_reasons: Counter[str] = Counter()
     entries: list[dict[str, Any]] = []
     skipped_budget = 0
     skipped_depth = 0
+    skipped_html_host = 0
     out_of_scope = 0
     seen_sources: set[str] = set()
+    html_origins: set[str] = set()
+
+    def _fail(url, reason, discovered_from, *, detail=None,
+              content_type=None):
+        failures.append({
+            "url": url, "error": reason, "detail": detail,
+            "content_type": content_type,
+            "discovered_from": discovered_from,
+        })
+        attempts.append({
+            "url": url, "result": reason,
+            "content_type": content_type,
+            "discovered_from": discovered_from,
+        })
+        failure_reasons[reason] += 1
 
     while queue:
         url, depth, discovered_from = queue.pop(0)
@@ -269,6 +328,13 @@ def discover_sitemaps(
         if len(files) + len(failures) >= max_sitemaps:
             break
         seen_sources.add(url)
+        if discovered_from == "conventional" and origin_of(url) in html_origins:
+            skipped_html_host += 1
+            attempts.append({
+                "url": url, "result": "SKIPPED_HTML_HOST",
+                "discovered_from": discovered_from,
+            })
+            continue
         if not client.scope.validate_url(url):
             out_of_scope += 1
             attempts.append({
@@ -283,55 +349,33 @@ def discover_sitemaps(
                 "discovered_from": discovered_from,
             })
             continue
-        result = client.get(url)
+        result = client.get(url, max_bytes=MAX_XML_BYTES)
+        content_type = result.content_type or None
         if result.error:
-            failures.append({
-                "url": url, "error": result.error,
-                "detail": result.error_detail,
-                "discovered_from": discovered_from,
-            })
-            attempts.append({
-                "url": url, "result": result.error,
-                "discovered_from": discovered_from,
-            })
+            _fail(url, result.error, discovered_from,
+                  detail=result.error_detail, content_type=content_type)
             continue
         if result.status == 404 or result.status == 410:
             attempts.append({
                 "url": url, "result": "NOT_FOUND",
+                "content_type": content_type,
                 "discovered_from": discovered_from,
             })
             continue
         if result.status is None or not (200 <= result.status < 300):
-            failures.append({
-                "url": url, "error": f"HTTP_{result.status}",
-                "discovered_from": discovered_from,
-            })
-            attempts.append({
-                "url": url, "result": f"HTTP_{result.status}",
-                "discovered_from": discovered_from,
-            })
+            _fail(url, f"HTTP_{result.status}", discovered_from,
+                  content_type=content_type)
             continue
         try:
             parsed = parse_sitemap(result.body, url)
-        except UnsafeXmlError as exc:
-            failures.append({
-                "url": url, "error": "UNSAFE_XML", "detail": str(exc),
-                "discovered_from": discovered_from,
-            })
-            attempts.append({
-                "url": url, "result": "UNSAFE_XML",
-                "discovered_from": discovered_from,
-            })
-            continue
         except SitemapError as exc:
-            failures.append({
-                "url": url, "error": "NOT_A_SITEMAP", "detail": str(exc),
-                "discovered_from": discovered_from,
-            })
-            attempts.append({
-                "url": url, "result": "NOT_A_SITEMAP",
-                "discovered_from": discovered_from,
-            })
+            reason = getattr(exc, "reason", "NOT_A_SITEMAP")
+            _fail(url, reason, discovered_from,
+                  detail=str(exc), content_type=content_type)
+            if reason == "HTML_NOT_SITEMAP" and discovered_from == "conventional":
+                html_origin = origin_of(url)
+                if html_origin:
+                    html_origins.add(html_origin)
             continue
 
         record = {
@@ -349,7 +393,10 @@ def discover_sitemaps(
             "errors": parsed["errors"],
         }
         files.append(record)
-        entries.extend(parsed["entries"])
+        entries.extend(
+            {**entry, "discovered_from": url}
+            for entry in parsed["entries"]
+        )
         attempts.append({
             "url": url, "result": "FOUND", "kind": parsed["kind"],
             "children": len(parsed["sitemaps"]),
@@ -385,7 +432,9 @@ def discover_sitemaps(
         "analysis": analysis,
         "skipped_budget": skipped_budget,
         "skipped_depth": skipped_depth,
+        "skipped_html_host": skipped_html_host,
         "out_of_scope": out_of_scope,
+        "failure_reasons": dict(sorted(failure_reasons.items())),
         "truncated": any(file.get("truncated") for file in files),
     }
 
@@ -406,5 +455,7 @@ def summarize_sitemaps(result: dict[str, Any]) -> dict[str, Any]:
         ]),
         "skipped_budget": result.get("skipped_budget", 0),
         "skipped_depth": result.get("skipped_depth", 0),
+        "skipped_html_host": result.get("skipped_html_host", 0),
         "out_of_scope": result.get("out_of_scope", 0),
+        "failure_reasons": result.get("failure_reasons") or {},
     }

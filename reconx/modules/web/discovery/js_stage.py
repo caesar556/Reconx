@@ -77,7 +77,7 @@ def _collection_status(collection: dict[str, Any]) -> str:
     if not stats.get("total"):
         return "SKIPPED"
     if not stats.get("analyzed"):
-        return "FAILED"
+        return "PARTIAL" if stats.get("budget_exhausted") else "FAILED"
     if stats.get("failed") or stats.get("budget_exhausted"):
         return "PARTIAL"
     return "COMPLETED"
@@ -89,13 +89,24 @@ def _collection_detail(collection: dict[str, Any],
     if not stats.get("total"):
         return "no JavaScript resources discovered"
     if not stats.get("analyzed"):
+        if stats.get("budget_exhausted") or stats.get("budget_skipped"):
+            return ("request budget exhausted before any JavaScript "
+                    "could be analyzed")
         return "no JavaScript resource could be retrieved"
+    if stats.get("budget_exhausted") or stats.get("budget_skipped"):
+        return (f"request budget exhausted "
+                f"({stats.get('budget_skipped', 0)} resource(s) skipped)")
     if analysis["analysis_failures"]:
         return f"{analysis['analysis_failures']} JavaScript file(s) failed analysis"
-    if stats.get("failed"):
-        return f"{stats.get('failed', 0)} resource(s) failed"
-    if stats.get("budget_exhausted"):
-        return "request budget exhausted"
+    reasons = {
+        reason: count
+        for reason, count in (stats.get("failure_reasons") or {}).items()
+        if reason not in ("NOT_JAVASCRIPT", "EMPTY_BODY")
+    }
+    if reasons:
+        return "resource failures: " + ", ".join(
+            f"{reason} x{count}" for reason, count in sorted(reasons.items())
+        )
     return None
 
 

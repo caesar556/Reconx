@@ -96,6 +96,8 @@ def javascript_findings(endpoints: list[dict[str, Any]],
             context={
                 "path": endpoint.get("path"),
                 "kind": endpoint.get("kind"),
+                "category": endpoint.get("category"),
+                "evidence": endpoint.get("evidence") or [],
                 "methods": endpoint.get("methods") or [],
                 "parameters": endpoint.get("parameters") or [],
                 "dynamic": bool(endpoint.get("dynamic")),
@@ -195,6 +197,15 @@ def build_crawl_section(crawl: dict[str, Any]) -> dict[str, Any]:
         "discovered_sample": _safe_url_list(
             discovered[:MAX_DISCOVERED_SAMPLE]
         ),
+        "csp_hosts": [
+            {
+                "host": item.get("host"),
+                "source_urls": _safe_url_list(
+                    item.get("source_urls") or []
+                ),
+            }
+            for item in crawl.get("csp_hosts") or []
+        ],
         "katana": {
             key: value
             for key, value in (crawl.get("katana") or {}).items()
@@ -250,6 +261,7 @@ def build_javascript_section(
             "source_pages": _safe_url_list(
                 resource.get("source_pages") or []
             ),
+            "discovered_from": _safe_url(resource.get("discovered_from")),
             "discovery_methods": resource.get("discovery_methods") or [],
             "status": resource.get("status"),
             "content_type": resource.get("content_type"),

@@ -13,7 +13,9 @@ import json
 import logging
 import subprocess
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,7 +23,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from reconx.config import (
+    CRTSH_ATTEMPTS,
     CRTSH_DEFAULT_TIMEOUT,
+    CRTSH_MAX_BYTES,
+    CRTSH_RETRY_DELAY,
     SUBDOMAIN_DEFAULT_TIMEOUT,
 )
 from reconx.utils.intelligence import normalize_hostname
@@ -39,53 +44,139 @@ SOURCE_NAMES = ("subfinder", "assetfinder", "crtsh")
 MAX_SOURCE_WORKERS = len(SOURCE_NAMES)
 
 
-def fetch_crtsh_subdomains(target, timeout=CRTSH_DEFAULT_TIMEOUT):
+class CrtshError(RuntimeError):
+    """Classified crt.sh failure with a stable code.
+
+    ``transient`` marks failures worth retrying (rate limits, server
+    errors, timeouts); permanent failures are raised immediately.
+    """
+
+    def __init__(self, code, detail=None, *, transient=False):
+        message = str(code)
+        if detail:
+            message = f"{message}: {detail}"
+        super().__init__(message)
+        self.code = str(code)
+        self.detail = detail
+        self.transient = bool(transient)
+
+
+def _parse_crtsh_entries(entries, target):
+    """Extract in-scope hostnames from crt.sh JSON entries.
+
+    Certificate fields are attacker-controlled text and may be ``null``
+    (crt.sh emits ``"common_name": null``), non-strings, or contain
+    several newline-separated names; every value is coerced before use.
+    """
+    names = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for field in ("common_name", "name_value"):
+            raw = entry.get(field)
+            if raw is None:
+                continue
+            for name in str(raw).splitlines():
+                name = name.strip().lower().rstrip(".")
+                if name.startswith("*."):
+                    name = name[2:]
+                if not name or " " in name or "*" in name:
+                    continue
+                if "." not in name:
+                    continue
+                if name == target or name.endswith("." + target):
+                    names.add(name)
+    return names
+
+
+def _fetch_crtsh_once(target, timeout, max_bytes):
+    query = urllib.parse.quote(target, safe=".")
+    url = f"https://crt.sh/?q=%25.{query}&output=json"
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "reconx", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(max_bytes + 1)
+    except urllib.error.HTTPError as error:
+        transient = error.code in (408, 429, 500, 502, 503, 504)
+        raise CrtshError(
+            f"CRTSH_HTTP_{error.code}",
+            error.reason,
+            transient=transient,
+        ) from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        reason = getattr(error, "reason", None) or error
+        raise CrtshError(
+            "CRTSH_TIMEOUT" if "timed out" in str(reason).lower()
+            else "CRTSH_CONNECTION_ERROR",
+            str(reason)[:200],
+            transient=True,
+        ) from error
+
+    if len(raw) > max_bytes:
+        raise CrtshError(
+            "CRTSH_RESPONSE_TOO_LARGE",
+            f"response exceeded {max_bytes} bytes",
+        )
+    text = raw.decode("utf-8", errors="ignore")
+    try:
+        entries = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise CrtshError(
+            "CRTSH_BAD_JSON",
+            f"invalid JSON response ({error.msg} at line {error.lineno})",
+            transient=True,
+        ) from error
+    if not isinstance(entries, list):
+        raise CrtshError(
+            "CRTSH_BAD_PAYLOAD",
+            f"expected a JSON list, got {type(entries).__name__}",
+        )
+    return entries
+
+
+def fetch_crtsh_subdomains(
+    target,
+    timeout=CRTSH_DEFAULT_TIMEOUT,
+    *,
+    attempts=CRTSH_ATTEMPTS,
+    retry_delay=CRTSH_RETRY_DELAY,
+    max_bytes=CRTSH_MAX_BYTES,
+    sleep=time.sleep,
+):
     """
     Collect subdomains from crt.sh Certificate Transparency logs.
 
-    Returns a set of hostnames under target. Raises on network/parse
-    errors so the caller can mark the source as failed.
+    Returns a set of hostnames under target. Transient failures (rate
+    limits, 5xx, timeouts, malformed bodies) are retried with
+    exponential backoff; the last failure is raised as ``CrtshError``
+    so the caller can mark the source as failed without losing the
+    other sources.
     """
-
-    url = f"https://crt.sh/?q=%25.{target}&output=json"
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": "reconx"}
-    )
-
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        entries = json.loads(
-            response.read().decode("utf-8", errors="ignore")
-        )
-
-    names = set()
-
-    for entry in entries:
-
-        raw_names = [
-            entry.get("common_name", ""),
-            entry.get("name_value", "")
-        ]
-
-        for raw in raw_names:
-
-            for name in raw.splitlines():
-
-                name = name.strip().lower().rstrip(".")
-
-                if name.startswith("*."):
-                    name = name[2:]
-
-                if not name or " " in name or "*" in name:
-                    continue
-
-                if "." not in name:
-                    continue
-
-                if name == target or name.endswith("." + target):
-                    names.add(name)
-
-    return names
+    target = str(target or "").strip().lower().rstrip(".")
+    if not target:
+        raise CrtshError("CRTSH_INVALID_TARGET", "empty target")
+    attempts = max(1, int(attempts))
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            entries = _fetch_crtsh_once(target, timeout, max_bytes)
+        except CrtshError as error:
+            last_error = error
+            if not error.transient or attempt >= attempts:
+                raise
+            delay = max(0.0, float(retry_delay)) * (2 ** (attempt - 1))
+            logger.warning(
+                "crt.sh attempt %d/%d failed (%s); retrying in %.1fs",
+                attempt, attempts, error, delay,
+            )
+            if delay:
+                sleep(delay)
+            continue
+        return _parse_crtsh_entries(entries, target)
+    raise last_error  # pragma: no cover - loop always returns or raises
 
 
 def _normalize_source_lines(text: str) -> set[str]:
@@ -223,6 +314,7 @@ def run_subdomain_enum(
                     encoding="utf-8",
                 )
         except (
+            CrtshError,
             subprocess.CalledProcessError,
             subprocess.TimeoutExpired,
             FileNotFoundError,

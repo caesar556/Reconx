@@ -106,6 +106,28 @@ _PROVIDER_PATTERNS = (
         "confidence": "high", "category": "credential",
         "tags": ["npm"],
     },
+    # Client-side identifiers that are designed to be public.
+    {
+        "kind": "recaptcha_site_key",
+        "regex": re.compile(r"\b6L[0-9A-Za-z_-]{38}\b"),
+        "confidence": "low", "category": "public_identifier",
+        "tags": ["recaptcha", "captcha"],
+    },
+    {
+        "kind": "google_tag_manager_id",
+        "regex": re.compile(r"\bGTM-[A-Z0-9]{4,}\b"),
+        "confidence": "low", "category": "public_identifier",
+        "tags": ["google", "gtm", "analytics"],
+    },
+    {
+        "kind": "segment_write_key",
+        "regex": re.compile(
+            r"""(?<=\banalytics\.load\(")"""
+            r"""[A-Za-z0-9]{32}(?="\))"""
+        ),
+        "confidence": "low", "category": "public_identifier",
+        "tags": ["segment", "analytics"],
+    },
 )
 
 _GENERIC = re.compile(
@@ -122,6 +144,18 @@ _PLACEHOLDER = re.compile(
     r"placeholder|xxxx|replace|redacted|fake|not[_-]?real|lorem|"
     r"foobar|process\.env|import\.meta|window\.|<[^>]+>|\{\{|\}\})"
 )
+
+_HASH_LIKE = re.compile(r"^(?:[0-9a-f]{32,128})$", re.IGNORECASE)
+_URL_LIKE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|/|\.\.?/)", re.IGNORECASE)
+_NUMERIC_LIKE = re.compile(r"^[\d.:%+-]+$")
+_REPEATED = re.compile(r"^(.)\1{7,}$")
+# How much a key name itself proves "this is a credential".
+_KEY_WEIGHTS = {
+    "password": 3, "passwd": 3, "pwd": 3,
+    "secret": 3, "secret_key": 3, "private_key": 3, "client_secret": 3,
+    "api_key": 2, "apikey": 2, "access_token": 2, "auth_token": 2,
+    "refresh_token": 2, "bearer": 1, "token": 1,
+}
 
 _PRIVATE_IP = re.compile(
     r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
@@ -229,6 +263,7 @@ def make_tool_finding(
         context=redact_text(context or "")[:240],
         tags=list(tags) + ["external_extractor"],
         timestamp=timestamp,
+        extractor="jsluice",
     )
     return finding
 
@@ -245,10 +280,13 @@ def merge_secret_findings(
     for finding in findings or []:
         if not isinstance(finding, dict):
             continue
+        # Fingerprint first: the same raw value found by the native
+        # scanner and by jsluice must merge even when their kind labels
+        # differ, so multi-extractor agreement can be detected.
         key = (
             finding.get("type"),
-            finding.get("kind"),
-            finding.get("fingerprint") or finding.get("value"),
+            finding.get("fingerprint")
+            or (finding.get("kind"), finding.get("value")),
         )
         existing = merged.get(key)
         if existing is None:
@@ -261,6 +299,9 @@ def merge_secret_findings(
             context["source_urls"] = sorted({
                 str(finding.get("source_url"))
             } - {"None"})
+            context["extractors"] = sorted(
+                {str(finding.get("context", {}).get("extractor"))} - {"None"}
+            )
             copy["context"] = context
             merged[key] = copy
             continue
@@ -273,6 +314,10 @@ def merge_secret_findings(
             set(context.get("source_urls") or [])
             | ({str(finding.get("source_url"))} - {"None"})
         )
+        context["extractors"] = sorted(
+            set(context.get("extractors") or [])
+            | ({str(finding.get("context", {}).get("extractor"))} - {"None"})
+        )
         existing["tags"] = sorted(
             set(existing.get("tags") or []) | set(finding.get("tags") or [])
         )
@@ -281,6 +326,16 @@ def merge_secret_findings(
                 rank.get(existing.get("confidence"), 0):
             existing["confidence"] = finding.get("confidence")
     result = list(merged.values())
+    levels = ["low", "medium", "high"]
+    for item in result:
+        extractors = (item.get("context") or {}).get("extractors") or []
+        if "native" in extractors and "jsluice" in extractors:
+            item["tags"] = sorted(
+                set(item.get("tags") or []) | {"multi_extractor_agreement"}
+            )
+            level = item.get("confidence")
+            if level in levels[:-1]:
+                item["confidence"] = levels[levels.index(level) + 1]
     result.sort(key=lambda item: (
         {"high": 0, "medium": 1, "low": 2}.get(item.get("confidence"), 3),
         str(item.get("kind")),
@@ -329,14 +384,47 @@ def redact_text(text: str) -> str:
     return redacted
 
 
-def _credential_confidence(value: str) -> str:
+def _looks_benign(value: str, key: str) -> bool:
+    """Reject values that cannot be credentials regardless of key name."""
+    if not value:
+        return True
+    lowered = value.lower()
+    if lowered in ("undefined", "null", "true", "false", "nan", "none"):
+        return True
+    if _URL_LIKE.match(value) or _NUMERIC_LIKE.match(value):
+        return True
+    if _REPEATED.match(value):
+        return True
+    if _HASH_LIKE.match(value) and _KEY_WEIGHTS.get(key, 1) <= 1:
+        # A bare hash under a weak key is an integrity hash, not a secret.
+        return True
+    return False
+
+
+def _credential_confidence(value: str, key: str = "") -> tuple[str, list[str]]:
     entropy = _entropy(value)
     classes = _character_classes(value)
+    weight = _KEY_WEIGHTS.get(key, 1)
     if len(value) >= 20 and entropy >= 3.5 and classes >= 3:
-        return "high"
-    if len(value) >= 12 and entropy >= 2.5 and classes >= 2:
-        return "medium"
-    return "low"
+        confidence = "high"
+    elif len(value) >= 12 and entropy >= 2.5 and classes >= 2:
+        confidence = "medium"
+    else:
+        confidence = "low"
+    reasons = [
+        f"key={key or 'unknown'}",
+        f"key_weight={weight}",
+        f"entropy={entropy:.2f}",
+        f"classes={classes}",
+        f"length={len(value)}",
+    ]
+    if weight >= 3 and confidence == "medium" and entropy >= 3.0:
+        confidence = "high"
+        reasons.append("promoted: strong key name")
+    if weight <= 1 and confidence == "high":
+        confidence = "medium"
+        reasons.append("demoted: weak key name")
+    return confidence, reasons
 
 
 def _secret_finding(
@@ -350,6 +438,7 @@ def _secret_finding(
     context: str,
     tags: Iterable[str],
     timestamp: Optional[str],
+    extractor: str = "native",
 ) -> dict[str, Any]:
     display = redact_secret(raw_value, kind)
     finding = make_finding(
@@ -359,7 +448,7 @@ def _secret_finding(
         source_file=source_file,
         source_url=source_url,
         confidence=confidence,
-        context={"kind": kind, "redacted": True},
+        context={"kind": kind, "redacted": True, "extractor": extractor},
         tags=list(tags) + [kind, category, "redacted"],
         timestamp=timestamp,
     )
@@ -408,12 +497,13 @@ def scan_secrets(
         if any(left <= start < right for left, right in provider_spans):
             continue
         value = match.group("value")
-        if _is_placeholder(value):
+        key = match.group("key").lower().replace("-", "_")
+        if _is_placeholder(value) or _looks_benign(value, key):
             continue
-        confidence = _credential_confidence(value)
+        confidence, reasons = _credential_confidence(value, key)
         if confidence == "low":
             continue
-        findings.append(_secret_finding(
+        finding = _secret_finding(
             kind="generic_credential",
             category="credential",
             raw_value=value,
@@ -421,9 +511,14 @@ def scan_secrets(
             source_file=source_file,
             source_url=source_url,
             context=redact_text(_snippet(text, start, end)),
-            tags=[match.group("key").lower().replace("-", "_")],
+            tags=[key],
             timestamp=timestamp,
-        ))
+        )
+        finding["context"].update({
+            "matched_key": key,
+            "reasons": reasons,
+        })
+        findings.append(finding)
 
     # -- non-secret indicators ----------------------------------------
     indicators: list[dict[str, Any]] = []

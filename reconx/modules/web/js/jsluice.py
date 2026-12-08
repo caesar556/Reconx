@@ -185,6 +185,12 @@ def parse_url_records(
                 record.get("method")
                 or operation_is_strong(record.get("type"))
             ) else "medium",
+            "evidence": (
+                "jsluice_strong" if (
+                    record.get("method")
+                    or operation_is_strong(record.get("type"))
+                ) else "jsluice_weak"
+            ),
             "context": _record_source(record) or (
                 f"jsluice type={record.get('type') or 'unknown'}"
             ),

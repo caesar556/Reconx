@@ -66,6 +66,13 @@ def render_markdown(report: dict[str, Any]) -> str:
     )
     lines.append(f"- Endpoints: **{summary.get('endpoints', 0)}** "
                  f"({summary.get('endpoints_high_confidence', 0)} high confidence)")
+    if summary.get("endpoints_all") is not None:
+        lines.append(
+            f"- Endpoint records: **{summary.get('endpoints_all')}** "
+            f"({summary.get('endpoints_content', 0)} content links, "
+            f"{summary.get('endpoints_framework_internal', 0)} "
+            f"framework internals)"
+        )
     lines.append(f"- Routes: **{summary.get('routes', 0)}**")
     lines.append(
         f"- Secret indicators: **{summary.get('secrets', 0)}** "
@@ -120,6 +127,20 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"{sitemap_summary.get('assets', 0)} assets), "
         f"duplicates removed: {sitemap_summary.get('duplicates', 0)}"
     )
+    failures = sitemaps.get("failures") or []
+    if failures:
+        lines.append("")
+        lines.append("### Sitemap request failures")
+        lines.append("")
+        lines.extend(_table(
+            ["URL", "Result", "Content-Type", "Detail", "Discovered from"],
+            [
+                (item.get("url"), item.get("error"),
+                 item.get("content_type"), item.get("detail"),
+                 item.get("discovered_from"))
+                for item in failures[:25]
+            ],
+        ))
     lines.append("")
     analysis = sitemaps.get("analysis") or {}
     lines.append("### Interesting sitemap URLs")
@@ -191,6 +212,19 @@ def render_markdown(report: dict[str, Any]) -> str:
             for page in (crawl.get("pages") or [])[:40]
         ],
     ))
+    csp_hosts = crawl.get("csp_hosts") or []
+    if csp_hosts:
+        lines.append("")
+        lines.append("### CSP-referenced hosts")
+        lines.append("")
+        lines.extend(_table(
+            ["Host", "Seen on"],
+            [
+                (item.get("host"),
+                 ", ".join(item.get("source_urls") or [])[:200])
+                for item in csp_hosts[:25]
+            ],
+        ))
 
     _section(lines, "JavaScript")
     javascript = report.get("javascript") or {}
@@ -200,6 +234,17 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"({stats.get('external', 0)} external, {stats.get('inline', 0)} inline), "
         f"analyzed: {stats.get('analyzed', 0)}, failed: {stats.get('failed', 0)}"
     )
+    reasons = stats.get("failure_reasons") or {}
+    if reasons:
+        lines.append("- Outcomes: " + ", ".join(
+            f"{reason} x{count}" for reason, count in sorted(reasons.items())
+        ))
+    skipped_reasons = stats.get("skipped_reasons") or {}
+    if skipped_reasons:
+        lines.append("- Skipped: " + ", ".join(
+            f"{reason} x{count}"
+            for reason, count in sorted(skipped_reasons.items())
+        ))
     frameworks = javascript.get("frameworks") or {}
     if frameworks.get("names"):
         lines.append("- Frameworks: " + ", ".join(frameworks["names"]))
@@ -212,10 +257,12 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("### Endpoints")
     lines.append("")
     lines.extend(_table(
-        ["Endpoint", "Methods", "Confidence", "Kind", "Tags", "Dynamic"],
+        ["Endpoint", "Methods", "Confidence", "Category", "Kind", "Tags",
+         "Dynamic"],
         [
             (endpoint.get("value"), ", ".join(endpoint.get("methods") or []),
-             endpoint.get("confidence"), endpoint.get("kind"),
+             endpoint.get("confidence"), endpoint.get("category"),
+             endpoint.get("kind"),
              ", ".join(endpoint.get("tags") or []),
              "yes" if endpoint.get("dynamic") else "no")
             for endpoint in (javascript.get("endpoints") or [])[:60]

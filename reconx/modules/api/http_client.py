@@ -260,8 +260,13 @@ class ApiHttpClient:
 
     def request(self, method: str, url: str, *,
                 headers: Optional[dict[str, str]] = None,
-                is_initial: bool = False) -> HttpResult:
+                is_initial: bool = False,
+                max_bytes: Optional[int] = None) -> HttpResult:
         method = method.upper()
+        limit = (
+            self.max_response_bytes
+            if max_bytes is None else max(1, int(max_bytes))
+        )
         result = HttpResult(method=method, url=url, final_url=url)
         if method not in SAFE_METHODS:
             result.error = "UNSAFE_METHOD_BLOCKED"
@@ -283,7 +288,7 @@ class ApiHttpClient:
                 raw = self._transport(method, current_url,
                                       self._headers(headers),
                                       self.timeout, self.verify_tls,
-                                      self.max_response_bytes)
+                                      limit)
             except Exception as error:  # transport errors are classified, not raised
                 result.error = classify_error(error)
                 result.error_detail = str(error)[:300]
@@ -291,10 +296,10 @@ class ApiHttpClient:
                 return result
 
             status, resp_headers, body = raw[0], raw[1] or {}, raw[2] or b""
-            truncated = bool(raw[3]) if len(raw) > 3 else len(body) > self.max_response_bytes
+            truncated = bool(raw[3]) if len(raw) > 3 else len(body) > limit
             if isinstance(body, str):
                 body = body.encode("utf-8", errors="ignore")
-            body = body[: self.max_response_bytes]
+            body = body[:limit]
             norm_headers = {str(k).lower(): str(v) for k, v in dict(resp_headers).items()}
             result.status = int(status) if status is not None else None
             result.headers = norm_headers

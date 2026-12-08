@@ -42,6 +42,38 @@ _HTTP_METHODS = frozenset(
 )
 UNKNOWN_METHOD = "UNKNOWN"
 
+# Paths that are framework machinery, content navigation or static
+# assets, not application API surface.  They stay in the data set but are
+# categorized (and confidence-capped) so the endpoint list is actionable.
+_FRAMEWORK_INTERNAL = re.compile(
+    r"^/(?:_next|_app|_document|_error|_not-found|_global-error)(?:/|$)",
+    re.IGNORECASE,
+)
+_CONTENT_PATH = re.compile(
+    r"^/(?:articles?|categories?|hc|blog|stories|news|resources|guides?|"
+    r"docs?|help|support|community|forum|topics?|tags?)(?:/|$)",
+    re.IGNORECASE,
+)
+_STATIC_PATH_HINTS = ("/theming_assets/", "/vendor/", "/static/")
+_PLACEHOLDER_SEGMENT = re.compile(
+    r"^(?:EXPR[A-Z]*|SENTRY_OPTIONAL_PREFIX|ROOT|YOUR_[A-Z0-9_]+|"
+    r"[A-Z][A-Z0-9]*_[A-Z0-9_]+)$"
+)
+_CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
+_EVIDENCE_WEIGHTS = {
+    "fetch_call": 40,
+    "axios_call": 40,
+    "xhr_open": 40,
+    "jquery_ajax": 35,
+    "send_beacon": 40,
+    "websocket_call": 45,
+    "config_base_url": 20,
+    "bare_string": 10,
+    "jsluice_strong": 35,
+    "jsluice_weak": 15,
+    "external_extractor": 15,
+}
+
 NAMESPACE_HOSTS = {
     "www.w3.org", "w3.org", "schema.org", "json-schema.org",
     "ns.adobe.com", "purl.org", "xmlns.com", "ogp.me",
@@ -54,7 +86,7 @@ _CALL_PATTERNS = (
         ),
         "kind": "rest", "method_group": None, "value_group": 2,
         "confidence": "high", "default_method": "GET",
-        "method_after": True,
+        "method_after": True, "evidence": "fetch_call",
     },
     {
         "regex": re.compile(
@@ -63,7 +95,7 @@ _CALL_PATTERNS = (
             re.IGNORECASE,
         ),
         "kind": "rest", "method_group": 1, "value_group": 3,
-        "confidence": "high",
+        "confidence": "high", "evidence": "axios_call",
     },
     {
         "regex": re.compile(
@@ -71,7 +103,7 @@ _CALL_PATTERNS = (
             r"""\s*(["'`])([^"'`\n]{1,1024})\3""",
         ),
         "kind": "rest", "method_group": 2, "value_group": 4,
-        "confidence": "high",
+        "confidence": "high", "evidence": "xhr_open",
     },
     {
         "regex": re.compile(
@@ -80,7 +112,7 @@ _CALL_PATTERNS = (
             re.IGNORECASE,
         ),
         "kind": "rest", "method_group": 1, "value_group": 3,
-        "confidence": "high",
+        "confidence": "high", "evidence": "jquery_ajax",
     },
     {
         "regex": re.compile(
@@ -89,6 +121,7 @@ _CALL_PATTERNS = (
         ),
         "kind": "rest", "method_group": None, "value_group": 2,
         "confidence": "high", "default_method": "POST",
+        "evidence": "send_beacon",
     },
     {
         "regex": re.compile(
@@ -96,7 +129,7 @@ _CALL_PATTERNS = (
             r"""([^"'`\n]{1,1024})\1"""
         ),
         "kind": "websocket", "method_group": None, "value_group": 2,
-        "confidence": "high",
+        "confidence": "high", "evidence": "websocket_call",
     },
 )
 
@@ -284,6 +317,81 @@ def _classify_kind(value: str, base_kind: str) -> str:
     return "path"
 
 
+def _path_of_value(value: str) -> str:
+    if "://" in value or value.startswith("//"):
+        candidate = value if not value.startswith("//") else "https:" + value
+        parsed = urlsplit(candidate)
+        return parsed.path or "/"
+    return value.split("?", 1)[0] or "/"
+
+
+def _has_placeholder(value: str) -> bool:
+    path = _path_of_value(value)
+    return any(
+        _PLACEHOLDER_SEGMENT.match(segment)
+        for segment in path.split("/") if segment
+    )
+
+
+def _categorize(path: str, kind: str) -> str:
+    lowered = (path or "/").lower()
+    if _FRAMEWORK_INTERNAL.match(path):
+        return "framework_internal"
+    if kind == "websocket":
+        return "websocket"
+    if kind == "graphql" or "graphql" in lowered:
+        return "graphql"
+    if any(hint in lowered for hint in _STATIC_PATH_HINTS):
+        return "static"
+    if _CONTENT_PATH.match(path) and not _API_SEGMENT.search(lowered):
+        return "content"
+    if _api_like(path) or kind in ("rest", "absolute"):
+        return "api"
+    return "other"
+
+
+def _score(record: dict[str, Any]) -> int:
+    weights = [
+        _EVIDENCE_WEIGHTS.get(item, 5)
+        for item in record.get("evidence") or []
+    ]
+    score = max(weights) if weights else 0
+    if record.get("methods"):
+        score += 5
+    if len(record.get("occurrences") or []) > 1:
+        score += 5
+    return min(100, score)
+
+
+def _apply_confidence_rules(record: dict[str, Any]) -> dict[str, Any]:
+    """Attach category/score and cap confidence by what the path proves."""
+    path = record.get("path") or "/"
+    category = _categorize(path, record.get("kind") or "path")
+    record["category"] = category
+    cap = "high"
+    reasons: list[str] = []
+    if category == "framework_internal":
+        cap = "low"
+        reasons.append("framework-internal path")
+    elif category == "static":
+        cap = "low"
+        reasons.append("static asset path")
+    elif category == "content":
+        cap = "medium"
+        reasons.append("content/navigation path")
+    if _has_placeholder(record.get("value") or path):
+        cap = "low"
+        reasons.append("unresolved placeholder segment")
+    confidence = record.get("confidence") or "low"
+    if _CONFIDENCE_RANK.get(confidence, 0) > _CONFIDENCE_RANK.get(cap, 0):
+        confidence = cap
+        reasons.append(f"capped at {cap}")
+    record["confidence"] = confidence
+    record["confidence_reasons"] = reasons
+    record["score"] = _score(record)
+    return record
+
+
 def _merge_occurrence(
     store: dict[str, dict[str, Any]],
     value: str,
@@ -297,6 +405,7 @@ def _merge_occurrence(
     source_file: Optional[str],
     source_url: Optional[str],
     scope: Any = None,
+    evidence: str = "unknown",
 ) -> None:
     key = _endpoint_key(value)
     kind = _classify_kind(value, base_kind)
@@ -349,6 +458,7 @@ def _merge_occurrence(
             "occurrences": [occurrence],
             "source_file": source_file,
             "source_url": source_url,
+            "evidence": [evidence] if evidence else [],
         }
         if scope is not None and url:
             existing["in_scope"] = bool(scope.validate_url(url))
@@ -358,6 +468,10 @@ def _merge_occurrence(
     if known_method and known_method not in existing["methods"]:
         existing["methods"].append(known_method)
     existing["occurrences"].append(occurrence)
+    if evidence:
+        existing["evidence"] = sorted(
+            set(existing.get("evidence") or []) | {evidence}
+        )
     existing["parameters"] = sorted(
         set(existing["parameters"]) | set(parameters)
     )
@@ -416,6 +530,7 @@ def extract_endpoints(
                 source_file=source_file,
                 source_url=source_url,
                 scope=scope,
+                evidence=pattern.get("evidence") or "call_site",
             )
 
     for match in _CONFIG_PATTERN.finditer(text):
@@ -443,6 +558,7 @@ def extract_endpoints(
             source_file=source_file,
             source_url=source_url,
             scope=scope,
+            evidence="config_base_url",
         )
 
     for match in _STRING.finditer(text):
@@ -464,9 +580,10 @@ def extract_endpoints(
             source_file=source_file,
             source_url=source_url,
             scope=scope,
+            evidence="bare_string",
         )
 
-    endpoints = list(store.values())
+    endpoints = [_apply_confidence_rules(item) for item in store.values()]
     endpoints.sort(key=lambda item: (
         {"high": 0, "medium": 1, "low": 2}.get(item["confidence"], 3),
         item["path"],
@@ -501,8 +618,9 @@ def merge_endpoint_observations(
             source_file=observation.get("source_file"),
             source_url=observation.get("source_url"),
             scope=scope,
+            evidence=observation.get("evidence") or "external_extractor",
         )
-    endpoints = list(store.values())
+    endpoints = [_apply_confidence_rules(item) for item in store.values()]
     endpoints.sort(key=lambda item: (
         {"high": 0, "medium": 1, "low": 2}.get(item["confidence"], 3),
         item["path"],
@@ -563,7 +681,11 @@ def merge_endpoint_sets(
             existing["versioned"] = bool(
                 existing.get("versioned") or endpoint.get("versioned")
             )
-    result = list(merged.values())
+            existing["evidence"] = sorted(
+                set(existing.get("evidence") or [])
+                | set(endpoint.get("evidence") or [])
+            )
+    result = [_apply_confidence_rules(item) for item in merged.values()]
     result.sort(key=lambda item: (
         {"high": 0, "medium": 1, "low": 2}.get(item["confidence"], 3),
         item["path"],

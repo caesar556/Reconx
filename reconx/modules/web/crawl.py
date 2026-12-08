@@ -18,11 +18,12 @@ import os
 import shutil
 import signal
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional
 
 from reconx.modules.web.assets import extract_page_assets, is_html_response
-from reconx.modules.web.urls import normalize_url
+from reconx.modules.web.urls import extract_csp_hosts, normalize_url
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ def native_crawl(
     pages: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    csp_hosts: dict[str, list[str]] = {}
     seen: set[str] = set()
     queued: set[str] = set()
     frontier: list[tuple[str, int, Optional[str]]] = []
@@ -155,6 +157,14 @@ def native_crawl(
                             frontier.append(
                                 (link, item_depth + 1, url)
                             )
+                for csp_host in extract_csp_hosts(
+                    (getattr(result, "headers", {}) or {}).get(
+                        "content-security-policy"
+                    )
+                ):
+                    csp_hosts.setdefault(csp_host, [])
+                    if url not in csp_hosts[csp_host]:
+                        csp_hosts[csp_host].append(url)
                 pages.append(record)
                 final_url = normalize_url(result.final_url or url)
                 if final_url:
@@ -172,6 +182,10 @@ def native_crawl(
         "pages": pages,
         "failures": failures,
         "skipped": skipped,
+        "csp_hosts": [
+            {"host": host, "source_urls": urls}
+            for host, urls in sorted(csp_hosts.items())
+        ],
         "requests": completed,
         "budget_exhausted": bool(client.budget_exhausted),
     }
@@ -223,13 +237,21 @@ def run_katana(
         "-mdp", str(max(1, max_pages)),
         "-fs", field_scope,
         "-ef", _KATANA_EXTENSION_FILTER,
+        # Parse JavaScript it already fetched for endpoints, keep
+        # XHR method metadata, and collapse near-duplicate URLs
+        # (/articles/123 vs /articles/124) so the page budget goes to
+        # distinct content.  No form filling, no second jsluice pass.
+        "-jc", "-xhr", "-fsu", "-fst", "10", "-retry", "1",
     ]
     for seed in valid_seeds:
         command.extend(["-u", seed])
 
+    started = time.monotonic()
     stdout = ""
     stderr = ""
     timed_out = False
+    terminated = False
+    killed = False
     try:
         process = subprocess.Popen(
             command,
@@ -244,10 +266,12 @@ def run_katana(
             timed_out = True
             try:
                 os.killpg(process.pid, signal.SIGTERM)
+                terminated = True
                 stdout, stderr = process.communicate(timeout=5)
             except (ProcessLookupError, subprocess.TimeoutExpired):
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
+                    killed = True
                 except ProcessLookupError:
                     pass
                 stdout, stderr = process.communicate()
@@ -266,15 +290,19 @@ def run_katana(
             "error": "KATANA_FAILED",
             "detail": str(error)[:200],
         }
+    duration = round(time.monotonic() - started, 3)
 
     urls: list[dict[str, Any]] = []
     seen: set[str] = set()
     dropped = 0
     malformed = 0
+    lines_total = 0
+    duplicates = 0
     for line in (stdout or "").splitlines():
         line = line.strip()
         if not line:
             continue
+        lines_total += 1
         try:
             record = json.loads(line)
         except json.JSONDecodeError:
@@ -296,6 +324,7 @@ def run_katana(
             dropped += 1
             continue
         if normalized in seen:
+            duplicates += 1
             continue
         seen.add(normalized)
         headers = (
@@ -324,21 +353,46 @@ def run_katana(
             ) or [],
         })
 
+    partial = bool(timed_out or process.returncode not in (0, None))
+    # A timed-out crawl that still produced URLs is partial data, not a
+    # failed source: keep it and never double-report it as an error.
+    if timed_out:
+        error = None if urls else "KATANA_TIMEOUT"
+    elif process.returncode not in (0, None):
+        error = "KATANA_EXIT_NONZERO"
+    else:
+        error = None
+    detail_parts: list[str] = []
+    if timed_out:
+        detail_parts.append(
+            f"wall-clock limit reached after {duration:g}s; "
+            f"{len(urls)} URL(s) kept"
+        )
+    if error == "KATANA_EXIT_NONZERO":
+        detail_parts.append(f"katana exited with {process.returncode}")
+    stderr_tail = _safe_stderr(stderr)
+    if stderr_tail:
+        detail_parts.append(stderr_tail)
     return {
         "available": True,
         "urls": urls,
-        "partial": bool(timed_out or process.returncode not in (0, None)),
+        "partial": partial,
         "timed_out": timed_out,
+        "terminated": terminated,
+        "killed": killed,
         "returncode": process.returncode,
+        "duration_seconds": duration,
         "dropped_out_of_scope": dropped,
         "malformed_lines": malformed,
-        "error": (
-            "KATANA_TIMEOUT" if timed_out
-            else ("KATANA_EXIT_NONZERO"
-                  if process.returncode not in (0, None) else None)
-        ),
-        "detail": _safe_stderr(stderr) if process.returncode not in (0, None) else None,
+        "lines_total": lines_total,
+        "duplicates": duplicates,
+        "error": error,
+        "detail": "; ".join(detail_parts)[:400] or None,
+        "stderr_tail": stderr_tail or None,
         "url_count": len(urls),
+        "urls_with_method": sum(
+            1 for item in urls if item.get("method")
+        ),
     }
 
 
@@ -481,6 +535,7 @@ def crawl_site(
         "pages": native_result.get("pages") or [],
         "failures": failures,
         "discovered_urls": discovered,
+        "csp_hosts": native_result.get("csp_hosts") or [],
         "partial": bool(
             native_result.get("budget_exhausted")
             or katana_result.get("partial")

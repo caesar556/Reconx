@@ -231,6 +231,7 @@ def build_correlation(
             "inline": bool(resource.get("inline")),
             "filename": resource.get("filename"),
             "source_pages": _bounded(script_pages.get(key) or []),
+            "discovered_from": resource.get("discovered_from"),
             "endpoints": _bounded(script_endpoints),
             "routes": _bounded(script_routes),
             "indicator_fingerprints": _bounded(script_indicators),
@@ -254,19 +255,29 @@ def build_correlation(
         scripts = endpoint_scripts.get(key) or []
         page_urls = endpoint_pages.get(key) or []
         shared = len(scripts) > 1 or len(page_urls) > 1
+        occurrences = endpoint.get("occurrences") or []
         endpoint_records.append({
             "key": key,
             "value": endpoint.get("value"),
             "path": endpoint.get("path"),
             "methods": list(endpoint.get("methods") or []),
             "kind": endpoint.get("kind"),
+            "category": endpoint.get("category"),
             "confidence": endpoint.get("confidence"),
             "tags": list(endpoint.get("tags") or []),
             "dynamic": bool(endpoint.get("dynamic")),
             "resolved": bool(endpoint.get("resolved")),
             "scripts": _bounded(scripts),
             "pages": _bounded(page_urls),
-            "occurrences": len(endpoint.get("occurrences") or []),
+            "source_files": _bounded(
+                occurrence.get("source_file")
+                for occurrence in occurrences
+            ),
+            "source_urls": _bounded(
+                occurrence.get("source_url")
+                for occurrence in occurrences
+            ),
+            "occurrences": len(occurrences),
             "shared": shared,
         })
     endpoint_records.sort(key=lambda item: (

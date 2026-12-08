@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import urlsplit
@@ -44,6 +45,15 @@ _VERSIONED_NAME = re.compile(
     re.IGNORECASE,
 )
 _HTML_TYPES = ("text/html", "application/xhtml+xml")
+
+# Vendor/theme bundles are usually identical across hosts and rarely
+# carry application endpoints; they are fetched only after real app
+# bundles have been selected.
+_VENDOR_PATH_HINTS = (
+    "/theming_assets/", "/vendor/", "/jquery", "/bootstrap",
+    "/lightbox", "/select2/", "/summernote", "/sweetalert",
+    "/datatables", "/clipboard", "/cdn-cgi/",
+)
 
 
 def script_filename(url: str) -> str:
@@ -135,6 +145,7 @@ def build_resource_registry(
                     "content_type": None,
                     "error": None,
                     "truncated": bool(script.get("truncated")),
+                    "discovered_from": page_url,
                 }
                 continue
             url = script.get("url")
@@ -162,6 +173,7 @@ def build_resource_registry(
                     "content_type": None,
                     "error": None,
                     "truncated": False,
+                    "discovered_from": page_url,
                 }
                 registry[normalized] = entry
             if page_url and page_url not in entry["source_pages"]:
@@ -172,10 +184,11 @@ def build_resource_registry(
 
     for item in extra_urls or []:
         if isinstance(item, str):
-            raw_url, method = item, "crawl"
+            raw_url, method, source_url = item, "crawl", None
         elif isinstance(item, dict):
             raw_url = item.get("url")
             method = item.get("discovery_method") or "crawl"
+            source_url = item.get("source_url")
         else:
             continue
         normalized = normalize_url(raw_url) if raw_url else None
@@ -197,12 +210,92 @@ def build_resource_registry(
                 "content_type": None,
                 "error": None,
                 "truncated": False,
+                "discovered_from": None,
             }
             registry[normalized] = entry
         if method not in entry["discovery_methods"]:
             entry["discovery_methods"].append(method)
+        if source_url:
+            source = normalize_url(source_url) or str(source_url)
+            entry["discovered_from"] = source
+            if not is_javascript_url(source) \
+                    and source not in entry["source_pages"]:
+                entry["source_pages"].append(source)
 
     return registry
+
+
+def _host_of(url: Optional[str]) -> str:
+    try:
+        return (urlsplit(url or "").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def resource_priority(entry: dict[str, Any],
+                      base_domain: Optional[str] = None) -> int:
+    """Rank a resource for the bounded fetch budget.
+
+    Application bundles referenced by a real page outrank vendor/theme
+    assets; within that group hashed bundles (the app's own chunks) and
+    same-registrable-domain hosts rank higher than third-party CDNs.
+    """
+    url = entry.get("url") or ""
+    path = urlsplit(url).path.lower()
+    host = _host_of(url)
+    score = 0
+    if entry.get("source_pages"):
+        score += 100
+    if path.endswith((".js", ".mjs", ".cjs")):
+        score += 30
+    if entry.get("hashed_filename"):
+        score += 15
+    if entry.get("versioned_filename"):
+        score += 5
+    if base_domain:
+        if host == base_domain:
+            score += 20
+        elif host.endswith("." + base_domain):
+            score += 10
+    if any(hint in path for hint in _VENDOR_PATH_HINTS):
+        score -= 80
+    filename = path.rsplit("/", 1)[-1]
+    if "." not in filename:
+        score -= 10
+    return score
+
+
+def _select_resources(
+    ordered: list[dict[str, Any]], max_files: int
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Take the highest-priority resources, deduping repeated vendor paths.
+
+    The same theming/vendor bundle is often linked from dozens of hosts;
+    fetching it once is enough.  App bundles are never deduped by path,
+    because the same path on two hosts can be two different deployments.
+    """
+    selected: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    seen_vendor_paths: set[str] = set()
+    for entry in ordered:
+        url = entry.get("url") or ""
+        path = urlsplit(url).path or "/"
+        # Only vendor/theme paths are deduped across hosts: the same asset
+        # is linked from many subdomains.  Hashed app bundles are kept
+        # per host because the same path can be a different deployment.
+        vendor_like = any(
+            hint in path.lower() for hint in _VENDOR_PATH_HINTS
+        )
+        if vendor_like and path in seen_vendor_paths:
+            skipped.append({"url": url, "reason": "DUPLICATE_PATH"})
+            continue
+        if len(selected) >= max_files:
+            skipped.append({"url": url, "reason": "MAX_FILES"})
+            continue
+        if vendor_like:
+            seen_vendor_paths.add(path)
+        selected.append(entry)
+    return selected, skipped
 
 
 def collect_javascript(
@@ -219,18 +312,20 @@ def collect_javascript(
 ) -> dict[str, Any]:
     """Fetch, scope-check and deduplicate JavaScript resources."""
     registry = build_resource_registry(pages, extra_urls)
-    external = [entry for entry in registry.values()
-                if not entry["inline"]]
+    base_domain = getattr(scope, "base_domain", None)
     inline = [entry for entry in registry.values() if entry["inline"]]
     inline = inline[:max_inline]
-    selected = external[:max_files]
-    skipped = [
-        {"url": entry["url"], "reason": "MAX_FILES"}
-        for entry in external[max_files:]
-    ]
+    ordered = sorted(
+        (entry for entry in registry.values() if not entry["inline"]),
+        key=lambda entry: (
+            -resource_priority(entry, base_domain), entry["url"] or ""
+        ),
+    )
+    selected, skipped = _select_resources(ordered, max_files)
 
     fetched = 0
-    failed = 0
+    counts: Counter[str] = Counter()
+    failure_reasons: Counter[str] = Counter()
     pending = selected
     workers = max(1, int(concurrency))
 
@@ -241,6 +336,10 @@ def collect_javascript(
         pending = []
 
         def fetch(entry: dict[str, Any]):
+            # One upfront budget check per worker: when the shared
+            # budget is gone, record a skip instead of a failed fetch.
+            if client.budget_exhausted:
+                return entry, None
             return entry, client.get(entry["url"])
 
         with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -249,18 +348,37 @@ def collect_javascript(
         discovered: list[tuple[str, dict[str, Any]]] = []
         for entry, result in results:
             fetched += 1
+            if result is None:
+                entry["error"] = "SKIPPED_BUDGET"
+                counts["budget_skipped"] += 1
+                skipped.append({
+                    "url": entry["url"], "reason": "SKIPPED_BUDGET",
+                })
+                if progress_callback:
+                    _progress(progress_callback, fetched, len(selected),
+                              entry, "SKIPPED_BUDGET")
+                continue
             entry["status"] = result.status
             entry["content_type"] = result.content_type or None
             if result.error and result.error != "RESPONSE_TOO_LARGE":
-                entry["error"] = result.error
-                failed += 1
+                if result.error == "MAX_REQUESTS_EXCEEDED":
+                    entry["error"] = "SKIPPED_BUDGET"
+                    counts["budget_skipped"] += 1
+                    skipped.append({
+                        "url": entry["url"], "reason": "SKIPPED_BUDGET",
+                    })
+                else:
+                    entry["error"] = result.error
+                    counts["transport_error"] += 1
+                    failure_reasons[result.error] += 1
                 if progress_callback:
                     _progress(progress_callback, fetched, len(selected),
-                              entry, result.error)
+                              entry, entry["error"])
                 continue
             if result.status is not None and not (200 <= result.status < 300):
                 entry["error"] = f"HTTP_{result.status}"
-                failed += 1
+                counts["http_error"] += 1
+                failure_reasons[entry["error"]] += 1
                 if progress_callback:
                     _progress(progress_callback, fetched, len(selected),
                               entry, entry["error"])
@@ -272,11 +390,13 @@ def collect_javascript(
                 and text.lstrip().lower().startswith(("<!doctype html", "<html"))
             ):
                 entry["error"] = "NOT_JAVASCRIPT"
-                failed += 1
+                counts["not_javascript"] += 1
+                failure_reasons["NOT_JAVASCRIPT"] += 1
                 continue
             if not text.strip():
                 entry["error"] = "EMPTY_BODY"
-                failed += 1
+                counts["empty_body"] += 1
+                failure_reasons["EMPTY_BODY"] += 1
                 continue
             entry["content"] = text
             entry["size"] = len(text)
@@ -319,6 +439,7 @@ def collect_javascript(
     for entry in selected:
         if entry.get("content") is None and not entry.get("error"):
             entry["error"] = "SKIPPED_BUDGET"
+            counts["budget_skipped"] += 1
             skipped.append({
                 "url": entry["url"],
                 "reason": "SKIPPED_BUDGET",
@@ -342,6 +463,7 @@ def collect_javascript(
         for method in entry.get("discovery_methods") or []:
             methods[method] = methods.get(method, 0) + 1
 
+    hard_failed = counts["transport_error"] + counts["http_error"]
     return {
         "resources": resources,
         "skipped": skipped,
@@ -350,8 +472,17 @@ def collect_javascript(
             "external": len(selected),
             "inline": len(inline),
             "analyzed": len(analyzed),
-            "failed": failed,
+            "failed": hard_failed,
+            "transport_error": counts["transport_error"],
+            "http_error": counts["http_error"],
+            "not_javascript": counts["not_javascript"],
+            "empty_body": counts["empty_body"],
+            "budget_skipped": counts["budget_skipped"],
+            "failure_reasons": dict(sorted(failure_reasons.items())),
             "skipped": len(skipped),
+            "skipped_reasons": dict(sorted(
+                Counter(item["reason"] for item in skipped).items()
+            )),
             "bytes": total_bytes,
             "hashed_filenames": sum(
                 1 for entry in resources if entry.get("hashed_filename")
