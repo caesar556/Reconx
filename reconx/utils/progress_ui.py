@@ -32,6 +32,7 @@ STATUS_STYLES = {
     "PARTIAL": "bold yellow",
     "FAILED": "bold red",
     "SKIPPED": "dim",
+    "DEGRADED": "bold yellow",
 }
 
 STATUS_MARKERS = {
@@ -39,6 +40,7 @@ STATUS_MARKERS = {
     "PARTIAL": ("!", "yellow"),
     "FAILED": ("✗", "red"),
     "SKIPPED": ("-", "dim"),
+    "DEGRADED": ("!", "yellow"),
 }
 
 

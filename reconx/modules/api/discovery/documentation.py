@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, Callable, Optional
+from urllib.parse import urljoin, urlparse
 
 from reconx.modules.api.discovery.common_paths import DOCUMENTATION_PATHS
 from reconx.modules.api.discovery.openapi_parser import (
@@ -21,6 +23,32 @@ from reconx.modules.api.http_client import ApiHttpClient
 
 logger = logging.getLogger(__name__)
 _MAX_CONSECUTIVE_429 = 3
+
+# Swagger-UI pages (FastAPI /docs, Spring swagger-ui) embed the spec
+# URL in their config: ``url: "/openapi.json"`` or ``"url": "…"``.
+_SPEC_URL_IN_HTML_RE = re.compile(
+    r"""["']?url["']?\s*[:=]\s*["']([^"']+\.(?:json|yaml))["']""", re.I
+)
+
+
+def spec_url_from_html(text: str, current_url: str) -> Optional[str]:
+    """Extract the spec URL a Swagger-UI page points at, if any.
+
+    Returns an absolute URL resolved against ``current_url``; the
+    scoped client still validates it before any request is spent.
+    """
+    if not text:
+        return None
+    match = _SPEC_URL_IN_HTML_RE.search(text)
+    if not match:
+        return None
+    candidate = match.group(1).strip()
+    if not candidate or candidate.startswith(("javascript:", "data:")):
+        return None
+    resolved = urljoin(current_url, candidate)
+    if urlparse(resolved).scheme not in ("http", "https"):
+        return None
+    return resolved
 
 
 def try_parse_yaml(text: str) -> Optional[dict[str, Any]]:
@@ -138,11 +166,51 @@ class DocumentationDiscovery:
                 spec = parse_spec_text(text, url, self._build)
             except ValueError as error:
                 # 200 but HTML (Swagger UI) or unrelated content: a hint,
-                # not a spec. Keep looking at the other locations.
+                # not a spec. Keep looking at the other locations -- but
+                # first follow the spec URL the UI page itself names,
+                # when it does (FastAPI /docs -> /openapi.json). The
+                # follow-up goes through the same scoped, budgeted
+                # client; a budget/scope refusal simply ends the hint.
                 entry["result"] = "NOT_A_SPEC"
                 entry["detail"] = str(error)[:200]
                 attempts.append(entry)
                 emit_progress(index, doc_path, entry)
+                follow_url = spec_url_from_html(text, url)
+                if follow_url and follow_url != url \
+                        and not self.client.budget_exhausted:
+                    entry["spec_url_hint"] = follow_url
+                    follow = self.client.get(follow_url)
+                    follow_entry: dict[str, Any] = {
+                        "path": urlparse(follow_url).path,
+                        "url": follow_url, "status": follow.status,
+                        "classification": follow.classification,
+                        "content_type": follow.content_type or None,
+                        "via": url,
+                    }
+                    attempts.append(follow_entry)
+                    if follow.status == 429:
+                        consecutive_429 += 1
+                    if follow.status == 200 and not follow.error:
+                        try:
+                            followed_spec = parse_spec_text(
+                                follow.text, follow_url, self._build
+                            )
+                        except ValueError:
+                            follow_entry["result"] = "NOT_A_SPEC"
+                        else:
+                            count = len(followed_spec.get("endpoints") or [])
+                            follow_entry["result"] = (
+                                "FOUND" if count else "EMPTY_SPEC")
+                            follow_entry["kind"] = followed_spec.get("kind")
+                            follow_entry["endpoints"] = count
+                            if count:
+                                parsed.append(followed_spec)
+                                break
+                    else:
+                        follow_entry["result"] = "FAILED" if follow.error \
+                            else "NOT_FOUND"
+                        if follow.error:
+                            follow_entry["error"] = follow.error
                 continue
             endpoint_count = len(spec.get("endpoints") or [])
             entry["result"] = "FOUND" if endpoint_count else "EMPTY_SPEC"

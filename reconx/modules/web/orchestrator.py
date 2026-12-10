@@ -42,6 +42,7 @@ from reconx.modules.web.discovery.report_payloads import (
     build_sitemaps_section,
     collect_findings,
 )
+from reconx.modules.web.budget import RequestBudgetCoordinator
 from reconx.modules.web.findings import count_by_confidence
 from reconx.modules.web.http import WebHttpClient
 from reconx.modules.web.reporting import build_web_report, write_web_reports
@@ -96,6 +97,22 @@ def run_web_discovery(
         tracker.start("web_discovery")
 
     seed_urls, origins = _seed_plan(scope, seeds)
+    # One shared hard budget across the native client and Katana
+    # (via the rate-limiting proxy).  Allocation, deterministically:
+    # earlier stages (robots/sitemaps/security.txt) draw first from
+    # the native side; the crawl then splits its page budget between
+    # engines (see crawl.py) while the proxy enforces the remaining
+    # aggregate cap for Katana.  The proxied (Katana) rate allocation
+    # is ``concurrency`` requests/second -- the same value crawl_site
+    # passes as Katana's halved ``-rl`` when both engines run -- via
+    # both the proxy token bucket and Katana's own limiter.  Native
+    # pacing remains the client delay slots.  HTTPS inner requests
+    # inside CONNECT tunnels are counted per connection, not per
+    # request (see web/budget.py).
+    coordinator = RequestBudgetCoordinator(
+        max_requests,
+        proxied_rate_per_sec=max(1, concurrency) if use_katana else None,
+    )
     client = WebHttpClient(
         scope,
         max_requests=max_requests,
@@ -105,6 +122,7 @@ def run_web_discovery(
         verify_tls=verify_tls,
         transport=transport,
         sleeper=sleeper,
+        budget_coordinator=coordinator,
     )
 
     robots = run_robots_stage(client, scope, origins, emit)
@@ -136,8 +154,17 @@ def run_web_discovery(
         use_katana=use_katana,
         emit=emit,
         errors=errors,
+        budget_coordinator=coordinator,
     )
     track_status(tracker, "web_crawl", crawl["status"], crawl.get("detail"))
+    track_status(
+        tracker, "katana",
+        crawl.get("katana_status") or "COMPLETED",
+        crawl.get("katana_error"),
+        details={
+            "tool": (crawl["result"].get("katana") or {}).get("tool"),
+        } if crawl.get("katana_status") else None,
+    )
     crawl_result = crawl["result"]
     pages = crawl_result.get("pages") or []
 
@@ -156,6 +183,14 @@ def run_web_discovery(
     )
     track_status(tracker, "web_javascript", javascript["status"],
                  javascript.get("detail"))
+    track_status(
+        tracker, "jsluice",
+        javascript.get("jsluice_status") or "COMPLETED",
+        javascript.get("jsluice_status_error"),
+        details={
+            "tool": (javascript.get("jsluice_result") or {}).get("tool"),
+        } if javascript.get("jsluice_status") else None,
+    )
 
     page_frameworks: dict[str, Any] = {"names": [], "evidence": {}}
     for page in pages:
@@ -240,6 +275,17 @@ def run_web_discovery(
             "max_sitemaps": max_sitemaps,
             "concurrency": concurrency,
             "verify_tls": verify_tls,
+            "shared_budget": coordinator.snapshot(),
+            "katana_proxy": (
+                (crawl_result.get("katana") or {}).get("proxy") or {}
+            ),
+            "budget_model": (
+                "shared hard cap across native client and Katana via "
+                "local rate-limiting proxy; Katana allocated rate is "
+                "concurrency req/s (proxy token bucket + katana -rl); "
+                "HTTPS counted per CONNECT tunnel, not per inner "
+                "request"
+            ),
         },
         summary=summary,
         robots={
@@ -285,6 +331,12 @@ def run_web_discovery(
         try:
             write_web_reports(output_dir, report, report_format)
         except (OSError, ValueError) as error:
+            # The tracker snapshot inside the (unwritten) report was
+            # taken before this failure; re-track so run_summary and
+            # any later status reads see FAILED, not the pre-write
+            # COMPLETED/PARTIAL.
+            track_status(tracker, "web_discovery", "FAILED",
+                         str(error)[:200])
             emit("stage_end", "reporting", status="FAILED",
                  detail=str(error)[:200])
             raise

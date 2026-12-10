@@ -24,6 +24,7 @@ def fake_subdomain_enum(domain, status_callback=None, output_dir=None,
 def fake_dns_analysis(domain, subdomains, output_dir=None,
                       status_callback=None, skip_subzy=False,
                       skip_active_takeover=False,
+                      takeover_providers_file=None,
                       execution_tracker=None):
     if execution_tracker is not None:
         execution_tracker.complete("dns_analysis")

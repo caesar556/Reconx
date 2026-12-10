@@ -219,6 +219,12 @@ class TestHttpProbeTrackerAndSans(unittest.TestCase):
             with patch(
                 "reconx.modules.http_probe.subprocess.Popen",
                 side_effect=lambda *a, **k: next(processes),
+            ), patch(
+                "reconx.modules.http_probe.probe_tool_version",
+                return_value={
+                    "binary": "httpx", "available": True,
+                    "version": "v1", "error": None,
+                },
             ):
                 run_httpx(
                     ["a.example.com", "b.example.com"],
@@ -253,7 +259,7 @@ class TestHttpProbeTrackerAndSans(unittest.TestCase):
         ):
             with patch.object(
                 http_probe, "_cert_details_for_host",
-                side_effect=lambda host: details[host],
+                side_effect=lambda host, port=443: details[host],
             ):
                 unique, provenance = http_probe._harvest_cert_sans_detailed(
                     records, "example.com"

@@ -33,6 +33,7 @@ from reconx.modules.web.js.jsluice import jsluice_available
 from reconx.modules.web.orchestrator import run_web_discovery
 from reconx.modules.web.scope import ScopeError, WebScope
 from reconx.utils.argparse_types import bounded_float, bounded_int
+from reconx.utils.execution_status import ModuleExecutionTracker
 from reconx.utils.output_manager import target_section_dir
 from reconx.utils.progress_ui import (
     STATUS_STYLES,
@@ -225,6 +226,10 @@ def run_web_cli(argv: list[str] | None = None) -> int:
     output = Path(args.output) if args.output else _default_output(scope.input)
     _print_banner(scope, output, args)
     ui = _WebProgressUI(console)
+    # Standalone runs track module statuses too (not just domain
+    # mode), so the report's modules section -- including katana/
+    # jsluice DEGRADED entries -- is populated identically in both.
+    tracker = ModuleExecutionTracker()
 
     try:
         with ui:
@@ -247,6 +252,7 @@ def run_web_cli(argv: list[str] | None = None) -> int:
                 report_format=args.format,
                 verify_tls=not args.insecure,
                 progress_callback=ui.handle,
+                execution_tracker=tracker,
             )
     except ScopeError as error:
         parser.error(str(error))

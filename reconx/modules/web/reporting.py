@@ -209,6 +209,20 @@ def build_web_report(
         for route in javascript.get("routes") or []
     ]
     findings = [sanitize_finding(finding) for finding in findings or []]
+    # Defense in depth: secret-bearing sections get the same
+    # sanitize_finding treatment as top-level findings (their
+    # context snippets are scrubbed by redact_text via _clean_uri),
+    # instead of passing through verbatim.
+    clean_javascript = {
+        key: (
+            [sanitize_finding(item) for item in value]
+            if key in ("secrets", "public_identifiers", "indicators")
+            and isinstance(value, list)
+            else value
+        )
+        for key, value in javascript.items()
+        if key not in ("endpoints", "routes")
+    }
     report = {
         "mode": "web",
         "target": target,
@@ -225,8 +239,7 @@ def build_web_report(
         "security_txt": sanitize_urls(security_txt),
         "crawl": crawl,
         "javascript": {
-            **{key: value for key, value in javascript.items()
-               if key not in ("endpoints", "routes")},
+            **clean_javascript,
             "endpoints": endpoints,
             "routes": routes,
         },

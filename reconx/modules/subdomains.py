@@ -34,6 +34,7 @@ from reconx.utils.output_manager import (
     SUBDOMAIN_ARTIFACTS,
     target_section_dir,
 )
+from reconx.utils.tool_probe import probe_tool_version, stderr_tail, tool_details
 
 if TYPE_CHECKING:
     from reconx.utils.execution_status import ModuleExecutionTracker
@@ -179,13 +180,49 @@ def fetch_crtsh_subdomains(
     raise last_error  # pragma: no cover - loop always returns or raises
 
 
-def _normalize_source_lines(text: str) -> set[str]:
+def _normalize_source_lines(text: str, target=None, stats=None) -> set[str]:
+    """Normalize source output lines to in-scope hostnames.
+
+    When ``target`` is given, hosts outside it are dropped and counted
+    in ``stats["out_of_scope"]``; non-empty lines that yield no
+    hostname are counted in ``stats["malformed"]``.  Counting (instead
+    of silently discarding) is what lets the caller distinguish a
+    clean parse from a partial one.
+    """
     names: set[str] = set()
+    malformed = 0
+    out_of_scope = 0
+    target_name = str(target or "").strip().lower().rstrip(".")
     for line in (text or "").splitlines():
+        if not line.strip():
+            continue
         host = normalize_hostname(line)
-        if host:
-            names.add(host)
+        if not host:
+            malformed += 1
+            continue
+        if target_name and host != target_name \
+                and not host.endswith("." + target_name):
+            out_of_scope += 1
+            continue
+        names.add(host)
+    if stats is not None:
+        stats["malformed"] = malformed
+        stats["out_of_scope"] = out_of_scope
     return names
+
+
+def _source_error_detail(error) -> str:
+    """Error text for a failed source, including captured stderr tail."""
+    message = str(error)
+    tail_source = None
+    if isinstance(error, subprocess.CalledProcessError):
+        tail_source = error.stderr or error.output
+    elif isinstance(error, subprocess.TimeoutExpired):
+        tail_source = error.stderr or error.stdout
+    tail = stderr_tail(tail_source)
+    if tail and tail not in message:
+        return f"{message}: {tail}"
+    return message
 
 
 def _run_external(command, timeout):
@@ -193,11 +230,15 @@ def _run_external(command, timeout):
 
     ``subprocess.run`` kills and reaps the child on timeout, so no
     process is left orphaned.  Callers remove the source artifact.
+    Decoding uses ``errors="replace"`` so undecodable tool output
+    degrades to a parse result instead of raising here.
     """
     return subprocess.run(
         command,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
         timeout=timeout,
     )
@@ -245,8 +286,11 @@ def run_subdomain_enum(
 
     # A file from a previous run must never be attributed to this one:
     # every source artifact starts absent and is written on success.
-    for path in source_files.values():
+    # Failure sidecars (``<source>_raw.txt`` diagnostics) get the same
+    # treatment so stale stderr can never pass as current output.
+    for name, path in source_files.items():
         path.unlink(missing_ok=True)
+        path.with_name(f"{name}_raw.txt").unlink(missing_ok=True)
     merged_file.unlink(missing_ok=True)
 
     status_lock = threading.Lock()
@@ -262,17 +306,19 @@ def run_subdomain_enum(
         if execution_tracker is not None:
             execution_tracker.start(name)
 
-    def tracker_finish(name, status, error=None):
+    def tracker_finish(name, status, error=None, details=None):
         if execution_tracker is None:
             return
         if status == "COMPLETED":
-            execution_tracker.complete(name, error=error)
+            execution_tracker.complete(name, error=error, details=details)
         elif status == "FAILED":
-            execution_tracker.fail(name, error)
+            execution_tracker.fail(name, error, details=details)
         elif status == "PARTIAL":
-            execution_tracker.partial(name, error=error)
+            execution_tracker.partial(name, error=error, details=details)
         elif status == "SKIPPED":
-            execution_tracker.skip(name, error=error)
+            execution_tracker.skip(name, error=error, details=details)
+        elif status == "DEGRADED":
+            execution_tracker.degraded(name, error=error, details=details)
 
     tracker_start("subdomain_enum")
     for name in unselected:
@@ -285,6 +331,11 @@ def run_subdomain_enum(
         path = source_files[name]
         names: set[str] = set()
         error: BaseException | None = None
+        parse_stats: dict[str, int] = {"malformed": 0, "out_of_scope": 0}
+        probe = probe_tool_version(name) if name in ("subfinder", "assetfinder") else None
+        details: dict[str, object] = {}
+        if probe is not None:
+            details["tool"] = tool_details(probe)
         try:
             if name == "subfinder":
                 result = _run_external(
@@ -292,14 +343,18 @@ def run_subdomain_enum(
                     SUBDOMAIN_DEFAULT_TIMEOUT,
                 )
                 path.write_text(result.stdout, encoding="utf-8")
-                names = _normalize_source_lines(result.stdout)
+                names = _normalize_source_lines(
+                    result.stdout, target=target, stats=parse_stats
+                )
             elif name == "assetfinder":
                 result = _run_external(
                     ["assetfinder", "--subs-only", target],
                     SUBDOMAIN_DEFAULT_TIMEOUT,
                 )
                 path.write_text(result.stdout, encoding="utf-8")
-                names = _normalize_source_lines(result.stdout)
+                names = _normalize_source_lines(
+                    result.stdout, target=target, stats=parse_stats
+                )
             else:
                 names = {
                     host
@@ -329,13 +384,60 @@ def run_subdomain_enum(
             logger.exception("Unexpected %s failure", name)
 
         if error is not None:
+            detail = _source_error_detail(error)
+            details["malformed_lines"] = parse_stats["malformed"]
+            details["out_of_scope"] = parse_stats["out_of_scope"]
+            # Preserve whatever the tool emitted as a diagnostic
+            # sidecar (not a source artifact): stdout stays verbatim
+            # in <source>.txt on success, but on failure only this
+            # sidecar keeps the evidence of what actually happened.
+            sidecar_parts = []
+            for captured in (
+                getattr(error, "stdout", None),
+                getattr(error, "stderr", None),
+                getattr(error, "output", None),
+            ):
+                if captured:
+                    text = (
+                        captured.decode("utf-8", errors="replace")
+                        if isinstance(captured, bytes)
+                        else str(captured)
+                    )
+                    if text.strip():
+                        sidecar_parts.append(text)
+            if sidecar_parts:
+                try:
+                    path.with_name(f"{name}_raw.txt").write_text(
+                        "\n".join(sidecar_parts), encoding="utf-8"
+                    )
+                except OSError:
+                    logger.debug("could not write %s diagnostics", name)
             path.unlink(missing_ok=True)
-            tracker_finish(name, "FAILED", error)
+            tracker_finish(name, "FAILED", detail, details=details)
             update_status(name, "failed")
-            logger.warning("%s error: %s", name.title(), error)
+            logger.warning("%s error: %s", name.title(), detail)
         else:
-            tracker_finish(name, "COMPLETED")
-            update_status(name, "completed")
+            details["malformed_lines"] = parse_stats["malformed"]
+            details["out_of_scope"] = parse_stats["out_of_scope"]
+            parse_problems = []
+            if parse_stats["malformed"]:
+                parse_problems.append(
+                    f"MALFORMED_LINES:{parse_stats['malformed']}"
+                )
+            if parse_stats["out_of_scope"]:
+                parse_problems.append(
+                    f"OUT_OF_SCOPE:{parse_stats['out_of_scope']}"
+                )
+            if parse_problems:
+                tracker_finish(
+                    name, "PARTIAL",
+                    "PARTIAL_PARSE: " + ",".join(parse_problems),
+                    details=details,
+                )
+                update_status(name, "completed")
+            else:
+                tracker_finish(name, "COMPLETED", details=details)
+                update_status(name, "completed")
         return name, names, error
 
     failed_sources: list[str] = []

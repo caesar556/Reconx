@@ -24,6 +24,7 @@ from reconx.modules.web.js.secrets import (
     merge_secret_findings,
     scan_secrets,
 )
+from reconx.utils.tool_probe import probe_tool_version, tool_details
 
 logger = logging.getLogger(__name__)
 
@@ -64,12 +65,45 @@ def run_javascript_stage(
     detail = _collection_detail(collection, analysis)
     emit("stage_end", "js_analysis", status=status, detail=detail,
          total=len(collection.get("resources") or []))
+    jsluice_status, jsluice_status_error = jsluice_tracker_status(
+        analysis, use_jsluice=use_jsluice
+    )
     return {
         "collection": collection,
         **analysis,
         "status": status,
         "detail": detail,
+        "jsluice_status": jsluice_status,
+        "jsluice_status_error": jsluice_status_error,
     }
+
+
+def jsluice_tracker_status(
+    analysis: dict[str, Any], *, use_jsluice: bool
+) -> tuple[str, Any]:
+    """Execution-tracker status for the optional jsluice enrichment.
+
+    Mirrors the Katana policy: user-disabled or no-JavaScript is
+    SKIPPED, a missing/unusable binary is DEGRADED (the native
+    analyzers still ran), a partial run is PARTIAL.
+    """
+    if not use_jsluice:
+        return "SKIPPED", "DISABLED"
+    result = analysis.get("jsluice_result") or {}
+    # _analyze sets NO_JAVASCRIPT when nothing was analyzed, and
+    # jsluice itself reports that code for an empty resource list.
+    if analysis.get("jsluice_error") == "NO_JAVASCRIPT" \
+            or result.get("error") == "NO_JAVASCRIPT":
+        return "SKIPPED", "NO_JAVASCRIPT"
+    if not result:
+        return "SKIPPED", analysis.get("jsluice_error") or "NOT_RUN"
+    if not result.get("available"):
+        return "DEGRADED", result.get("error") or "JSLUICE_NOT_FOUND"
+    if result.get("partial"):
+        return "PARTIAL", result.get("error") or result.get("detail")
+    if result.get("error"):
+        return "DEGRADED", result.get("error")
+    return "COMPLETED", None
 
 
 def _collection_status(collection: dict[str, Any]) -> str:
@@ -270,6 +304,11 @@ def _run_jsluice(
         result = run_jsluice(
             analyzed_resources, scope=scope, max_files=max_js_files
         )
+        if isinstance(result, dict):
+            # Diagnostic only: installed jsluice version (jsluice
+            # exposes no --version output, so this usually records
+            # availability with version=None).
+            result["tool"] = tool_details(probe_tool_version("jsluice"))
     except Exception as error:
         record_error(errors, "web_js_analysis", type(error).__name__, error)
         logger.warning("jsluice enrichment failed: %s", error)

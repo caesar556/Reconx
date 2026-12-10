@@ -526,6 +526,9 @@ class TestWebCli(unittest.TestCase):
         self.assertFalse(captured["use_jsluice"])
         self.assertEqual(captured["output_dir"], Path(tmp))
         self.assertEqual(captured["report_format"], "json")
+        # Standalone web runs track module statuses (incl. katana/
+        # jsluice entries) just like domain-mode --web runs.
+        self.assertIsNotNone(captured.get("execution_tracker"))
 
     def test_cli_returns_nonzero_for_failed_scan(self):
         def fake_run(target, **kwargs):

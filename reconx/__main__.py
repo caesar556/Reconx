@@ -39,7 +39,7 @@ from reconx.domain_report import finalize_domain_run
 from reconx.modules.dns_analysis import run_dns_analysis
 from reconx.modules.http_probe import run_httpx
 from reconx.modules.subdomains import SOURCE_NAMES, run_subdomain_enum
-from reconx.utils.argparse_types import bounded_float, bounded_int
+from reconx.utils.argparse_types import bounded_float, bounded_int, port_list
 from reconx.utils.execution_status import ModuleExecutionTracker
 from reconx.utils.output_manager import OutputManager, clean_target_output
 from reconx.utils.progress_ui import configure_rich_logging
@@ -355,6 +355,7 @@ def _run_domain_scan(domain, args, *, quiet=False):
                     status_callback=update_status,
                     skip_subzy=args.skip_subzy,
                     skip_active_takeover=args.skip_active_takeover,
+                    takeover_providers_file=args.takeover_providers_file,
                     execution_tracker=execution_tracker,
                     **dns_kwargs,
                 )
@@ -404,6 +405,8 @@ def _run_domain_scan(domain, args, *, quiet=False):
                 httpx_kwargs["cert_san_workers"] = args.cert_san_workers
             if args.cert_san_limit is not None:
                 httpx_kwargs["cert_san_limit"] = args.cert_san_limit
+            if args.cert_san_ports is not None:
+                httpx_kwargs["cert_san_ports"] = args.cert_san_ports
             if args.httpx_batch_size is not None:
                 httpx_kwargs["batch_size"] = args.httpx_batch_size
             if args.httpx_timeout is not None:
@@ -669,6 +672,15 @@ def main():
     )
 
     parser.add_argument(
+        "--cert-san-ports",
+        type=port_list,
+        default=None,
+        help="Comma-separated TLS ports for certificate SAN harvesting "
+             "(default: 443). Additional ports are harvested only "
+             "when explicitly listed here."
+    )
+
+    parser.add_argument(
         "--httpx-batch-size",
         type=bounded_int(1, 10000, "httpx-batch-size"),
         default=None,
@@ -700,6 +712,15 @@ def main():
         "--skip-active-takeover",
         action="store_true",
         help="Skip active takeover verification (DNS analysis still runs)"
+    )
+
+    parser.add_argument(
+        "--takeover-providers-file",
+        default=None,
+        help="External takeover provider-signature JSON file; entries "
+             "replace bundled providers by name (env var "
+             "RECONX_TAKEOVER_PROVIDERS_FILE works too). A malformed "
+             "file falls back to the bundled database."
     )
 
     parser.add_argument(

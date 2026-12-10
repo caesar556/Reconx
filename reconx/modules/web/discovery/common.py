@@ -10,7 +10,9 @@ from reconx.modules.web.urls import origin_of
 
 logger = logging.getLogger(__name__)
 
-STATUS_ORDER = {"COMPLETED": 0, "SKIPPED": 1, "PARTIAL": 2, "FAILED": 3}
+STATUS_ORDER = {
+    "COMPLETED": 0, "SKIPPED": 1, "DEGRADED": 2, "PARTIAL": 3, "FAILED": 4,
+}
 
 
 def utcnow() -> datetime:
@@ -49,19 +51,34 @@ def make_emitter(callback: Optional[Callable[[dict[str, Any]], None]]):
 
 
 def track_status(tracker: Any, name: str, status: str,
-                 detail: Any = None) -> None:
+                 detail: Any = None, details: Any = None) -> None:
     if tracker is None:
         return
     if tracker.get(name) is None:
         tracker.start(name)
+
+    def finish(method: str) -> None:
+        fn = getattr(tracker, method)
+        # COMPLETED entries historically carry no error text.
+        effective = None if method == "complete" else detail
+        if details is not None:
+            try:
+                fn(name, effective, details=details)
+                return
+            except TypeError:
+                pass  # duck-typed trackers without details support
+        fn(name, effective)
+
     if status == "COMPLETED":
-        tracker.complete(name)
+        finish("complete")
     elif status == "FAILED":
-        tracker.fail(name, detail)
+        finish("fail")
     elif status == "PARTIAL":
-        tracker.partial(name, detail)
+        finish("partial")
     elif status == "SKIPPED":
-        tracker.skip(name, detail)
+        finish("skip")
+    elif status == "DEGRADED":
+        finish("degraded")
 
 
 def record_error(errors: list[dict[str, Any]], stage: str, error: Any,

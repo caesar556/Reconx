@@ -108,7 +108,13 @@ class TestHttpxStaleOutput(unittest.TestCase):
                     _FakeProcess(json.dumps(record) + "\n"),
                     _TimeoutProcess(),
                 ],
-            ), patch("reconx.modules.http_probe.os.killpg"):
+            ), patch("reconx.modules.http_probe.os.killpg"), patch(
+                "reconx.modules.http_probe.probe_tool_version",
+                return_value={
+                    "binary": "httpx", "available": True,
+                    "version": "v1", "error": None,
+                },
+            ):
                 live = run_httpx(
                     ["a.example.com", "b.example.com"],
                     batch_size=1,

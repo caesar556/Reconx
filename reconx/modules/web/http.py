@@ -25,14 +25,22 @@ DEFAULT_ACCEPT = (
 
 
 class WebHttpClient(ApiHttpClient):
-    def __init__(self, scope, **kwargs):
+    def __init__(self, scope, budget_coordinator=None, **kwargs):
         kwargs.setdefault("user_agent", "reconx-web/1.0")
         super().__init__(scope, **kwargs)
         self._next_slot = 0.0
+        # Optional shared budget (see web/budget.py): when wired, a
+        # native request must also reserve from the coordinator that
+        # the rate-limiting proxy enforces for external engines, so
+        # max_requests is one aggregate cap rather than per-engine.
+        self.budget_coordinator = budget_coordinator
 
     def _reserve_slot(self) -> bool:
         with self._lock:
             if self.request_count >= self.max_requests:
+                return False
+            if self.budget_coordinator is not None and \
+                    not self.budget_coordinator.reserve("native"):
                 return False
             now = time.monotonic()
             wait = max(0.0, self._next_slot - now)

@@ -8,7 +8,8 @@ from typing import Any, Iterable, Optional
 from reconx.modules.api.scope import normalize_path
 
 _SOURCE_ORDER = ("openapi", "swagger", "spec_file", "postman", "postman_file",
-                 "common_paths", "black_box", "observed_response")
+                 "common_paths", "paths_file", "harvest", "black_box",
+                 "observed_response")
 _METHOD_ORDER = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE")
 _CONFIDENCE_RANK = {"unknown": 0, "low": 1, "medium": 2, "high": 3}
 # documented = authoritative spec; observed = live response; potential =

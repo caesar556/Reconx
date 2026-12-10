@@ -223,10 +223,25 @@ def finalize_domain_run(
         unique_sans = sorted(
             {record["hostname"] for record in cert_san_records}
         )
+        cert_details = (
+            (module_statuses.get("cert_sans") or {}).get("details") or {}
+        )
         ssl_summary = {
             "cert_sans_count": len(unique_sans),
             "cert_san_records": len(cert_san_records),
             "cert_sans": unique_sans,
+            # Certificate-count coverage kept separate from SAN
+            # yield: processed/skipped/failed certificates and the
+            # harvested SAN-entry count are reported independently.
+            "cert_san_coverage": {
+                "hosts": cert_details.get("hosts"),
+                "processed": cert_details.get("processed"),
+                "skipped": cert_details.get("skipped"),
+                "failed": cert_details.get("failed"),
+                "san_names": cert_details.get("san_names"),
+                "ports": cert_details.get("ports"),
+                "status": cert_status,
+            },
         }
     else:
         ssl_summary = None
@@ -351,7 +366,7 @@ def _print_summary(
             "host counts may be inflated[/bold yellow]"
         )
     for module_name, module_entry in module_statuses.items():
-        if module_entry["status"] in ("FAILED", "PARTIAL"):
+        if module_entry["status"] in ("FAILED", "PARTIAL", "DEGRADED"):
             console.print(
                 f"[bold yellow][!] Module {module_name}: "
                 f"{module_entry['status']}"

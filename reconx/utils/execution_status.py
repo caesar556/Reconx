@@ -16,8 +16,12 @@ COMPLETED = "COMPLETED"
 SKIPPED = "SKIPPED"
 FAILED = "FAILED"
 PARTIAL = "PARTIAL"
+# The module's own work finished, but an optional dependency was
+# unavailable or degraded (e.g. katana/jsluice not installed), so
+# coverage is reduced without the phase itself failing.
+DEGRADED = "DEGRADED"
 
-SUPPORTED_STATUSES = (COMPLETED, SKIPPED, FAILED, PARTIAL)
+SUPPORTED_STATUSES = (COMPLETED, SKIPPED, FAILED, PARTIAL, DEGRADED)
 
 
 def _now_iso() -> str:
@@ -47,6 +51,7 @@ class ModuleExecutionTracker:
                 "finished_at": None,
                 "duration_seconds": None,
                 "error": None,
+                "details": None,
             }
 
     def _finish(
@@ -54,6 +59,7 @@ class ModuleExecutionTracker:
         name: str,
         status: str,
         error: Union[str, BaseException, None] = None,
+        details: Union[dict[str, Any], None] = None,
     ) -> None:
         with self._lock:
             entry = self._modules.get(name)
@@ -64,12 +70,14 @@ class ModuleExecutionTracker:
                     "finished_at": None,
                     "duration_seconds": None,
                     "error": None,
+                    "details": None,
                 }
                 self._modules[name] = entry
             finished_at = _now_iso()
             entry["status"] = status
             entry["finished_at"] = finished_at
             entry["error"] = _coerce_error(error)
+            entry["details"] = dict(details) if details is not None else None
             if entry["started_at"] is None:
                 entry["duration_seconds"] = 0.0
             else:
@@ -80,33 +88,61 @@ class ModuleExecutionTracker:
                 )
 
     def complete(
-        self, name: str, error: Union[str, BaseException, None] = None
+        self,
+        name: str,
+        error: Union[str, BaseException, None] = None,
+        details: Union[dict[str, Any], None] = None,
     ) -> None:
-        self._finish(name, COMPLETED, error=error)
+        self._finish(name, COMPLETED, error=error, details=details)
 
     def fail(
-        self, name: str, error: Union[str, BaseException, None] = None
+        self,
+        name: str,
+        error: Union[str, BaseException, None] = None,
+        details: Union[dict[str, Any], None] = None,
     ) -> None:
-        self._finish(name, FAILED, error=_coerce_error(error) or "FAILED")
+        self._finish(
+            name, FAILED,
+            error=_coerce_error(error) or "FAILED", details=details,
+        )
 
     def partial(
-        self, name: str, error: Union[str, BaseException, None] = None
+        self,
+        name: str,
+        error: Union[str, BaseException, None] = None,
+        details: Union[dict[str, Any], None] = None,
     ) -> None:
-        self._finish(name, PARTIAL, error=error)
+        self._finish(name, PARTIAL, error=error, details=details)
+
+    def degraded(
+        self,
+        name: str,
+        error: Union[str, BaseException, None] = None,
+        details: Union[dict[str, Any], None] = None,
+    ) -> None:
+        self._finish(name, DEGRADED, error=error, details=details)
 
     def skip(
-        self, name: str, error: Union[str, BaseException, None] = None
+        self,
+        name: str,
+        error: Union[str, BaseException, None] = None,
+        details: Union[dict[str, Any], None] = None,
     ) -> None:
         # A skip recorded for a never-started module keeps
         # started_at/finished_at as None and duration 0.0, but its
         # status is SKIPPED -- never COMPLETED.
-        self._finish(name, SKIPPED, error=error)
+        self._finish(name, SKIPPED, error=error, details=details)
 
     # -- access ------------------------------------------------------
     def get(self, name: str) -> Optional[dict[str, Any]]:
         with self._lock:
             entry = self._modules.get(name)
-            return dict(entry) if entry is not None else None
+            if entry is None:
+                return None
+            copied = dict(entry)
+            if isinstance(copied.get("details"), dict):
+                copied["details"] = dict(copied["details"])
+            return copied
 
     def status_of(self, name: str) -> Optional[str]:
         entry = self.get(name)
@@ -120,6 +156,9 @@ class ModuleExecutionTracker:
             result: dict[str, dict[str, Any]] = {}
             for name, entry in self._modules.items():
                 copied = dict(entry)
+                if isinstance(copied.get("details"), dict):
+                    copied["details"] = dict(copied["details"])
+                copied.setdefault("details", None)
                 if copied["status"] is None:
                     # Started but never finished: report honestly as
                     # PARTIAL rather than a successful-looking status.

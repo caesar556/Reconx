@@ -1,8 +1,8 @@
 
 import json
 import logging
+import re
 import secrets
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from reconx.config import DNS_DEFAULT_LIFETIME, DNS_DEFAULT_TIMEOUT, DNS_DEFAULT_WORKERS
 from reconx.modules.takeover_verification import (
+    load_fingerprints_with_info,
     skip_verification,
     verify_candidates,
 )
@@ -21,6 +22,7 @@ from reconx.utils.output_manager import (
     LEGACY_DNS_ARTIFACTS,
     target_section_dir,
 )
+from reconx.utils.tool_probe import probe_tool_version, stderr_tail, tool_details
 
 if TYPE_CHECKING:
     from reconx.utils.execution_status import ModuleExecutionTracker
@@ -527,28 +529,64 @@ def inspect_cname(
     return cname_results
 
 
+def _subzy_result(status, results, error, probe=None, stats=None,
+                  detail=None):
+    return {
+        "status": status,
+        "results": results,
+        "error": error,
+        "detail": detail,
+        "tool": tool_details(probe),
+        "stats": stats or {
+            "findings": len(results), "negatives": 0,
+            "malformed": 0, "unrecognized": 0,
+        },
+    }
+
+
+def _write_subzy_raw(output_file, stdout_text, stderr_text=""):
+    """Preserve Subzy's full stdout (plus any stderr) verbatim.
+
+    ``subzy_raw.txt`` is diagnostic evidence: when a future Subzy
+    version changes its text format, the unparsed lines are exactly
+    what a maintainer needs, so nothing is filtered out here.
+    """
+    content = stdout_text or ""
+    tail = stderr_tail(stderr_text, limit=1000)
+    if tail:
+        content += f"\n--- stderr ---\n{tail}\n"
+    try:
+        output_file.write_text(content, encoding="utf-8", errors="replace")
+    except OSError as error:
+        logger.warning("Could not write Subzy raw output: %s", error)
+
+
 def run_subzy(subdomains, output_dir):
     """
     Run Subzy against discovered subdomains.
     Preserve raw output for manual validation.
+
+    Status distinguishes the outcomes a bare findings list cannot:
+    ``COMPLETED`` (ran, output parsed), ``PARTIAL`` (findings kept
+    but the process failed/timed out, or output went unparsed),
+    ``FAILED`` (no usable output), ``SKIPPED`` (no targets).
     """
 
-    output_file = output_dir / DNS_ARTIFACTS["subzy_raw"]
+    output_file = Path(output_dir) / DNS_ARTIFACTS["subzy_raw"]
 
-    if not shutil.which("subzy"):
+    targets = sorted({
+        str(item).strip().lower().rstrip(".")
+        for item in (subdomains or []) if str(item).strip()
+    })
+    if not targets:
+        return _subzy_result("SKIPPED", [], "NO_TARGETS")
+
+    # Non-fatal diagnostic: distinguishes a missing/unsupported Subzy
+    # from "no findings" when its output cannot be parsed.
+    probe = probe_tool_version("subzy")
+    if not probe["available"]:
         logger.warning("Subzy is not installed.")
-        return {
-            "status": "FAILED",
-            "results": [],
-            "error": "SUBZY_NOT_FOUND"
-        }
-
-    if not subdomains:
-        return {
-            "status": "SKIPPED",
-            "results": [],
-            "error": "NO_TARGETS"
-        }
+        return _subzy_result("FAILED", [], "SUBZY_NOT_FOUND", probe=probe)
 
     # Subzy needs a targets file on disk; it is plumbing, not output,
     # so it lives in a temp file and is deleted when the run ends.
@@ -556,7 +594,7 @@ def run_subzy(subdomains, output_dir):
         mode="w", encoding="utf-8", suffix=".txt",
         prefix="reconx-subzy-", delete=False,
     ) as targets_handle:
-        targets_handle.write("\n".join(sorted(set(subdomains))) + "\n")
+        targets_handle.write("\n".join(targets) + "\n")
         targets_file = Path(targets_handle.name)
 
     try:
@@ -572,99 +610,181 @@ def run_subzy(subdomains, output_dir):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=300,
             check=False
         )
 
-        raw_output = process.stdout
+        raw_output = process.stdout or ""
+        stderr_text = process.stderr or ""
 
-        findings = normalize_subzy(raw_output)
-
-        # Record only potential/vulnerable findings, not full output.
-        output_file.write_text(
-            "\n".join(finding["evidence"] for finding in findings)
-            + ("\n" if findings else "")
-        )
+        stats: dict[str, int] = {}
+        findings = normalize_subzy(raw_output, targets=targets, stats=stats)
+        _write_subzy_raw(output_file, raw_output, stderr_text)
 
         if process.returncode != 0:
-            return {
-                "status": "FAILED",
-                "results": [],
-                "error": f"SUBZY_EXIT_{process.returncode}"
-            }
+            error = f"SUBZY_EXIT_{process.returncode}"
+            detail = stderr_tail(stderr_text) or None
+            # Findings parsed from a nonzero exit are real evidence;
+            # keep them and report PARTIAL instead of discarding
+            # them behind a FAILED status.
+            status = "PARTIAL" if findings else "FAILED"
+            return _subzy_result(
+                status, findings, error,
+                probe=probe, stats=stats, detail=detail,
+            )
 
-        return {
-            "status": "COMPLETED",
-            "results": findings,
-            "error": None
-        }
+        if not findings and stats.get("unrecognized"):
+            return _subzy_result(
+                "PARTIAL", findings, "SUBZY_UNPARSED_OUTPUT",
+                probe=probe, stats=stats,
+                detail=(
+                    f"{stats['unrecognized']} output line(s) matched no "
+                    "known Subzy format; see subzy_raw.txt"
+                ),
+            )
 
-    except subprocess.TimeoutExpired:
-        return {
-            "status": "FAILED",
-            "results": [],
-            "error": "SUBZY_TIMEOUT"
-        }
+        return _subzy_result(
+            "COMPLETED", findings, None, probe=probe, stats=stats
+        )
+
+    except subprocess.TimeoutExpired as timeout_error:
+        salvaged = getattr(timeout_error, "stdout", None) or ""
+        if isinstance(salvaged, bytes):
+            salvaged = salvaged.decode("utf-8", errors="replace")
+        stats = {}
+        findings = normalize_subzy(
+            str(salvaged), targets=targets, stats=stats
+        )
+        _write_subzy_raw(output_file, str(salvaged))
+        return _subzy_result(
+            "PARTIAL" if findings else "FAILED",
+            findings,
+            "SUBZY_TIMEOUT",
+            probe=probe, stats=stats,
+        )
 
     except OSError as error:
-        return {
-            "status": "FAILED",
-            "results": [],
-            "error": str(error)
-        }
+        return _subzy_result(
+            "FAILED", [], str(error), probe=probe
+        )
     finally:
         targets_file.unlink(missing_ok=True)
 
 
-def normalize_subzy(raw_output):
+_SUBZY_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_SUBZY_STATUS_RE = re.compile(r"\[\s*(VULNERABLE|POTENTIAL|FAILED)\s*\]", re.I)
+_SUBZY_KEYWORD_RE = re.compile(r"\b(vulnerable|potential|takeover)\b", re.I)
+_SUBZY_HEADER_RE = re.compile(
+    r"^\[\s*(\*|No|Yes|\d+|!)\s*\]|^-{3,}$|^Saved output to\b"
+)
+_SUBZY_NEGATIONS = (
+    "not vulnerable",
+    "not potentially vulnerable",
+    "no longer vulnerable",
+    "never vulnerable",
+    "not a takeover",
+    "no takeover",
+    "no vulnerabilities",
+    "no vulnerability",
+)
+_SUBZY_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)"
+    r"(\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
+def _subzy_host_candidate(token):
+    cleaned = token.strip("[](){}<>\"',;:").rstrip(":/").lower().rstrip(".")
+    return cleaned
+
+
+def normalize_subzy(raw_output, targets=None, stats=None):
     """
     Parse Subzy output conservatively.
 
     A fingerprint match is only a potential finding,
-    never automatic confirmation.
+    never automatic confirmation.  Real Subzy (v1.2.x, verified
+    against a local fingerprint server) prints, with ANSI colour
+    codes around the status word::
+
+        [ VULNERABLE ]  -  host.example.com  [ Github ]
+        [ DISCUSSION ]  -  [Issue #37](https://...)
+
+    Parsing therefore strips ANSI first, requires the status word
+    (bracketed form preferred, bare keyword accepted for older
+    versions), and -- when the target set is known -- only accepts a
+    hostname that is actually one of the targets.  That last rule is
+    what stops provider names, version strings and discussion URLs
+    from becoming phantom findings.  ``stats`` (when given) receives
+    ``findings``/``negatives``/``malformed``/``unrecognized`` counts
+    so callers can distinguish "clean" from "unparsed" output.
     """
 
     findings = []
     seen = set()
+    negatives = 0
+    malformed = 0
+    unrecognized = 0
 
-    for line in raw_output.splitlines():
+    target_set = None
+    if targets is not None:
+        target_set = {
+            str(item).strip().lower().rstrip(".") for item in targets
+        }
 
-        line = line.strip()
+    for raw_line in (raw_output or "").splitlines():
+
+        line = _SUBZY_ANSI_RE.sub("", raw_line).strip()
 
         if not line:
             continue
 
         lowered = line.lower()
 
-        if any(
-            phrase in lowered
-            for phrase in [
-                "not vulnerable",
-                "no vulnerabilities",
-                "no takeover",
-                "not a takeover",
-            ]
-        ):
+        # Banner/config lines Subzy always prints are neither
+        # findings nor parse failures.
+        if _SUBZY_HEADER_RE.match(line):
+            continue
+        # Continuation lines under a finding carry reference URLs,
+        # never hostnames.
+        if re.match(r"\[\s*(DISCUSSION|DOCUMENTATION)\s*\]", line, re.I):
             continue
 
-        if not any(
-            keyword in lowered
-            for keyword in ["vulnerable", "potential", "takeover"]
-        ):
+        status_match = _SUBZY_STATUS_RE.search(line)
+        if status_match and status_match.group(1).upper() == "FAILED":
+            negatives += 1
             continue
 
-        parts = line.split()
+        if any(phrase in lowered for phrase in _SUBZY_NEGATIONS):
+            negatives += 1
+            continue
 
-        hostname = next(
-            (
-                part.rstrip(":/")
-                for part in parts
-                if "." in part and "/" not in part
-            ),
-            None
-        )
+        is_status_line = status_match is not None
+        if not is_status_line and not _SUBZY_KEYWORD_RE.search(line):
+            unrecognized += 1
+            continue
+
+        hostname = None
+        for token in line.split():
+            candidate = _subzy_host_candidate(token)
+            if target_set is not None:
+                if candidate in target_set:
+                    hostname = candidate
+                    break
+                continue
+            if "/" in token or "." not in candidate:
+                continue
+            bare = candidate.split(":")[0]
+            if _SUBZY_HOSTNAME_RE.match(bare):
+                hostname = bare
+                break
 
         if not hostname:
+            # A status/keyword line we cannot attribute to a target
+            # host is a parse problem worth counting, not a finding.
+            malformed += 1
             continue
 
         if hostname in seen:
@@ -677,6 +797,14 @@ def normalize_subzy(raw_output):
             "source": "subzy",
             "status": "NEEDS_MANUAL_VALIDATION",
             "evidence": line
+        })
+
+    if stats is not None:
+        stats.update({
+            "findings": len(findings),
+            "negatives": negatives,
+            "malformed": malformed,
+            "unrecognized": unrecognized,
         })
 
     return findings
@@ -1028,6 +1156,7 @@ def run_dns_analysis(
     status_callback=None,
     skip_subzy=False,
     skip_active_takeover=False,
+    takeover_providers_file=None,
     dns_workers=DNS_DEFAULT_WORKERS,
     dns_timeout=DNS_DEFAULT_TIMEOUT,
     execution_tracker: Optional["ModuleExecutionTracker"] = None
@@ -1123,21 +1252,36 @@ def run_dns_analysis(
         subzy_data = run_subzy(cname_targets, output_dir)
 
         if execution_tracker is not None:
+            subzy_details = {
+                "tool": subzy_data.get("tool"),
+                "stats": subzy_data.get("stats"),
+            }
             if subzy_data["status"] == "COMPLETED":
-                execution_tracker.complete("subzy")
+                execution_tracker.complete("subzy", details=subzy_details)
             elif subzy_data["status"] == "SKIPPED":
                 execution_tracker.skip(
-                    "subzy", error=subzy_data.get("error")
+                    "subzy",
+                    error=subzy_data.get("error"),
+                    details=subzy_details,
+                )
+            elif subzy_data["status"] == "PARTIAL":
+                execution_tracker.partial(
+                    "subzy",
+                    error=subzy_data.get("error") or "subzy partial",
+                    details=subzy_details,
                 )
             else:
                 execution_tracker.fail(
                     "subzy",
                     error=subzy_data.get("error") or "subzy failed",
+                    details=subzy_details,
                 )
 
         update_status(
             "subzy",
-            "completed" if subzy_data["status"] in ["COMPLETED", "SKIPPED"]
+            "completed" if subzy_data["status"] in [
+                "COMPLETED", "SKIPPED", "PARTIAL",
+            ]
             else "failed"
         )
 
@@ -1148,13 +1292,38 @@ def run_dns_analysis(
     )
 
     # Active verification: a live provider fingerprint upgrades a
-    # candidate; DNS-only dangling stays potential.
+    # candidate; DNS-only dangling stays potential.  Provider
+    # signatures come from the data-driven database (bundled JSON,
+    # optionally merged with an operator-supplied external file);
+    # loading never aborts the phase -- a broken external file falls
+    # back to bundled and is recorded in the summary.
+    providers_info: dict[str, Any] = {
+        "providers": None, "source": None, "error": None,
+    }
     if skip_active_takeover:
         takeover_candidates = skip_verification(takeover_candidates)
         active_takeover_status = "SKIPPED"
     else:
+        takeover_fingerprints = None
         try:
-            takeover_candidates = verify_candidates(takeover_candidates)
+            takeover_fingerprints, loaded_info = (
+                load_fingerprints_with_info(takeover_providers_file)
+            )
+            providers_info = {
+                "providers": loaded_info.get("providers"),
+                "source": loaded_info.get("source"),
+                "error": loaded_info.get("error"),
+            }
+        except Exception:
+            logger.exception(
+                "Takeover provider database failed to load; "
+                "verification will use no fingerprints"
+            )
+            providers_info["error"] = "PROVIDER_DB_LOAD_FAILED"
+        try:
+            takeover_candidates = verify_candidates(
+                takeover_candidates, fingerprints=takeover_fingerprints
+            )
             active_takeover_status = "COMPLETED"
         except Exception:
             logger.exception("Active takeover verification failed")
@@ -1188,6 +1357,9 @@ def run_dns_analysis(
         "takeover_candidates": len(takeover_candidates),
         "confirmed_takeovers": confirmed_takeovers,
         "active_takeover_status": active_takeover_status,
+        "takeover_providers": providers_info.get("providers"),
+        "takeover_providers_source": providers_info.get("source"),
+        "takeover_providers_error": providers_info.get("error"),
         "wildcard_dns": wildcard_dns,
         "apex_records_status": apex_records_status
     }
@@ -1220,7 +1392,26 @@ def run_dns_analysis(
     )
 
     if execution_tracker is not None:
-        execution_tracker.complete("dns_analysis")
+        # The parent phase must not read COMPLETED when a sub-phase
+        # it owns failed: apex collection and active verification
+        # failures degrade the DNS phase to PARTIAL (their own
+        # statuses stay in the summary above).
+        dns_problems = []
+        if apex_records_status != "COMPLETED":
+            dns_problems.append(
+                f"apex_records {apex_records_status}"
+            )
+        if active_takeover_status == "FAILED":
+            dns_problems.append("active_takeover FAILED")
+        if subzy_data["status"] == "FAILED":
+            dns_problems.append("subzy FAILED")
+        if dns_problems:
+            execution_tracker.partial(
+                "dns_analysis",
+                error="PARTIAL_DNS: " + "; ".join(dns_problems),
+            )
+        else:
+            execution_tracker.complete("dns_analysis")
 
     return {
         "dns_records": dns_records,

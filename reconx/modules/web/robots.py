@@ -12,6 +12,8 @@ operator can see when a file is inconsistent.
 
 from __future__ import annotations
 
+import posixpath
+import re
 from typing import Any, Optional
 from urllib.parse import urljoin
 
@@ -23,6 +25,50 @@ from reconx.modules.web.urls import (
 )
 
 _DIRECTIVES = ("allow", "disallow", "crawl-delay", "sitemap")
+
+_UNRESERVED_PCT_RE = re.compile(r"%([0-9A-Fa-f]{2})")
+_UNRESERVED = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+)
+
+
+def normalize_robots_path(value: str) -> str:
+    """Normalize one Allow/Disallow rule path for dedup/reporting.
+
+    Rules are root-relative prefixes: a missing leading slash is
+    added, duplicate slashes and dot segments collapse, and
+    percent-encoded *unreserved* characters are decoded so spelling
+    variants (``admin``, ``//admin//``, ``/%61dmin``) dedupe to one
+    entry.  REP wildcards are preserved: a trailing ``/*`` or a
+    trailing ``$`` end-anchor survives normalization.  The raw rule
+    stays available to callers via finding context when it differs.
+    """
+    path = (value or "").strip()
+    if not path:
+        return ""
+    if path in ("/", "/*"):
+        return path
+
+    def _decode(match: re.Match) -> str:
+        char = chr(int(match.group(1), 16))
+        return char if char in _UNRESERVED else match.group(0)
+
+    path = _UNRESERVED_PCT_RE.sub(_decode, path)
+    suffix = ""
+    if path.endswith("/*"):
+        suffix = "/*"
+        path = path[:-2] or "/"
+    elif path.endswith("$"):
+        suffix = "$"
+        path = path[:-1] or "/"
+    # Collapse any run of leading slashes (posixpath.normpath would
+    # otherwise preserve a leading exactly-double slash).
+    path = "/" + path.lstrip("/")
+    trailing_slash = path.endswith("/") and len(path) > 1
+    normalized = posixpath.normpath(path)
+    if trailing_slash and not normalized.endswith("/"):
+        normalized += "/"
+    return normalized + suffix
 
 
 def robots_url(origin: str) -> str:
@@ -54,6 +100,7 @@ def parse_robots(
     }
 
     current: Optional[dict[str, Any]] = None
+    raw_forms: dict[tuple[str, str], str] = {}
 
     def new_group() -> dict[str, Any]:
         nonlocal current
@@ -98,11 +145,14 @@ def parse_robots(
                     f"line {stats['lines']}: {key} before any user-agent"
                 )
             current["has_directives"] = True
-            current[key].append(value)
+            normalized = normalize_robots_path(value)
+            current[key].append(normalized)
+            if normalized:
+                raw_forms.setdefault((key, normalized), value)
             if key == "disallow":
                 if value == "":
                     stats["empty_disallow"] += 1
-                elif value in ("/", "/*"):
+                elif normalized in ("/", "/*"):
                     stats["blocks_all"] = True
             continue
 
@@ -173,6 +223,7 @@ def parse_robots(
                         | set(agents)
                     )
                     continue
+                raw_value = raw_forms.get((directive, value), value)
                 finding = make_finding(
                     f"robots.{directive}",
                     value,
@@ -183,6 +234,10 @@ def parse_robots(
                         "directive": directive.title(),
                         "user_agents": sorted(set(agents)),
                         "tags": tags,
+                        "evidence_only": True,
+                        "verified": False,
+                        **({"raw_value": raw_value}
+                           if raw_value != value else {}),
                         "conflicting": value in (set(group["allow"])
                                                  & set(group["disallow"])),
                     },
@@ -202,6 +257,8 @@ def parse_robots(
             context={
                 "raw_value": entry["value"],
                 "declared_on": source_url,
+                "evidence_only": True,
+                "verified": False,
             },
             tags=["robots", "sitemap"],
             timestamp=timestamp,
@@ -262,10 +319,17 @@ def summarize_robots(results: list[dict[str, Any]]) -> dict[str, Any]:
     duplicates = 0
     conflicts = 0
     failed = 0
+    user_agents: set[str] = set()
+    group_count = 0
     for result in results:
         if result.get("error"):
             failed += 1
             continue
+        for group in result.get("groups") or []:
+            group_count += 1
+            user_agents.update(
+                agent for agent in group.get("user_agents") or [] if agent
+            )
         for entry in result.get("sitemaps") or []:
             value = entry.get("url") or entry.get("value")
             if value and value not in sitemaps:
@@ -289,4 +353,6 @@ def summarize_robots(results: list[dict[str, Any]]) -> dict[str, Any]:
         "interesting_paths": interesting,
         "duplicates": duplicates,
         "conflicts": conflicts,
+        "user_agents": sorted(user_agents),
+        "groups": group_count,
     }

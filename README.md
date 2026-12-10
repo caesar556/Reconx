@@ -31,7 +31,7 @@ Most recon wrappers stop at "here is a list of subdomains." ReconX carries the d
 - **Concurrent multi-domain scans** — a scope file (`-d file.txt` / `--domain-list`) scans all listed domains in one invocation with whole per-domain pipelines running concurrently (`--jobs`, default 4; `--jobs 1` = sequential), each into its own `output/<domain>/` with identical artifacts.
 - **DNS analysis** — A/AAAA/CNAME resolution with failure classification (`NXDOMAIN`, `SERVFAIL`, `REFUSED`, `TIMEOUT`, `NO_ANSWER`, `OTHER`), apex `NS`/`MX`/`TXT`/`SOA`/`CAA` records, and wildcard DNS detection.
 - **Dangling CNAME detection** — every distinct CNAME target is resolved once, retried after transient failures, and only an `NXDOMAIN` target is treated as potentially dangling.
-- **Subdomain takeover checks** — Subzy fingerprint matching followed by independent, read-only HTTP(S) verification against 20 curated provider fingerprints.
+- **Subdomain takeover checks** — Subzy fingerprint matching followed by independent, read-only HTTP(S) verification against 27 curated provider fingerprints from a data-driven database (`takeover_providers.json`, replaceable per-provider via `--takeover-providers-file` or `RECONX_TAKEOVER_PROVIDERS_FILE`).
 - **HTTP probing** — `httpx` in configurable batches, collecting URL, status code, page title, and detected technologies.
 - **TLS certificate SAN harvesting** — SAN names are pulled from certificates served by live HTTPS hosts, with provenance and scope validation. Worker count and the number of certificates processed are bounded and configurable, harvesting can be disabled, and results from one failed certificate never discard the others.
 - **Host intelligence** — one merged record per hostname combining discovery sources, DNS records, HTTP responses, technologies, and certificate data. Certificate provenance is indexed once instead of rescanning every SAN per host.
@@ -48,13 +48,13 @@ Most recon wrappers stop at "here is a list of subdomains." ReconX carries the d
 
 ### Web asset discovery and JavaScript mining
 
-- **robots.txt intelligence** — Allow/Disallow/Sitemap/Crawl-delay parsing, duplicate and conflict diagnostics, and interesting-path tags. Rules are evidence, never vulnerability claims.
+- **robots.txt intelligence** — Allow/Disallow/Sitemap/Crawl-delay parsing with per-user-agent groups, path normalization and deduplication (`admin`, `//admin`, `/%61dmin` collapse to one entry; wildcards/`$` anchors preserved), duplicate and conflict diagnostics, and interesting-path tags. Rules are marked `evidence_only`/`verified: false` — intelligence about intent, never authorization and never proof a path exists. Only the explicit target scope authorizes requests.
 - **Sitemap discovery** — conventional locations, `robots.txt` declarations, `urlset` and `sitemapindex` documents, nested indexes, gzip files, `lastmod`/`changefreq`/`priority`, deduplication and path clustering. DTDs and external entities are rejected.
 - **security.txt validation** — checks `/.well-known/security.txt` before `/security.txt`, validates required fields and expiration, and redacts contact values.
-- **Crawling** — a native, scope-checked breadth-first crawler plus optional [Katana](https://github.com/projectdiscovery/katana) enrichment. When both run, they overlap under a split page budget and a halved Katana rate cap; neither engine can double the crawl. Neither engine executes JavaScript or submits forms.
+- **Crawling** — a native, scope-checked breadth-first crawler plus optional [Katana](https://github.com/projectdiscovery/katana) enrichment. When both run, they overlap under a split page budget, and Katana is routed through a local **rate-limiting egress proxy** (loopback-only) so both engines draw from one shared hard request budget (`max_requests`) enforced by a single coordinator — see "Request budgets" under Limitations for the exact model, including the HTTPS-tunnel caveat. Neither engine can double the crawl. Neither engine executes JavaScript or submits forms.
 - **JavaScript collection** — external script tags, inline code, `modulepreload`, Katana/sitemap seeds, and static `import`/`require`/worker references, with page provenance and hashed/versioned filename detection. jsluice URL and secret extraction run concurrently over the same downloaded files.
-- **Endpoint and route extraction** — `fetch`, `axios`, XHR, jQuery, `sendBeacon`, WebSocket, configuration objects and route declarations; REST/GraphQL/WebSocket classification; unresolved dynamic values are marked.
-- **Secret indicators** — provider patterns plus context-aware heuristics with confidence scores. Values are redacted everywhere; public identifiers are labelled separately and credentials are never validated or used.
+- **Endpoint and route extraction** — `fetch`, `axios` (including `axios.create` instance bases and object forms), XHR, jQuery (`$.get`/`$.ajax` included), `sendBeacon`, WebSocket/Socket.IO, configuration objects and route declarations (React/Vue/Angular shapes, `<Link>`, array navigation); REST/GraphQL/WebSocket classification; variable/concat/env-based URLs are resolved from same-file constants or marked unresolved with their variable names.
+- **Secret indicators** — provider patterns (AWS, GitHub/GitLab, Slack incl. webhooks, Stripe incl. webhook secrets, SendGrid, Twilio, PyPI, Google OAuth, JWT, PEM keys, Azure, npm) plus context-aware heuristics with confidence scores, line numbers and redacted context snippets. Values are redacted everywhere; public identifiers are labelled separately and credentials are never validated or used.
 - **Correlation** — page → script → endpoint/route/indicator relationships, including endpoints shared by multiple bundles.
 - **Reports** — JSON, Markdown and a concise terminal summary.
 
@@ -213,10 +213,12 @@ The target must be a bare domain name (no scheme, port, or path), for example `e
 | `--skip-cert-sans` | Skip TLS certificate SAN harvesting |
 | `--cert-san-workers` | Concurrent certificate workers (default: `20`) |
 | `--cert-san-limit` | Maximum certificates (hosts) processed; `0` means unlimited (default: `0`) |
+| `--cert-san-ports` | Comma-separated TLS ports for certificate SAN harvesting (default: `443`). Additional ports are contacted only when explicitly listed. Coverage (processed/skipped/failed certificates) is reported separately from SAN yield in `run_summary.json`. |
 | `--version` | Print the version and exit |
 | `--skip-dns` | Skip DNS analysis and Subzy. HTTP probing still runs on the enumerated subdomains. |
 | `--skip-subzy` | Run DNS analysis but skip the Subzy fingerprint check. |
 | `--skip-active-takeover` | Run DNS analysis and Subzy but skip active takeover verification. Candidates are recorded as skipped. |
+| `--takeover-providers-file` | External takeover provider-signature JSON; entries replace bundled providers by name (env var `RECONX_TAKEOVER_PROVIDERS_FILE` also works). Malformed files fall back to the bundled database and are recorded in the DNS summary. |
 | `--web` | After HTTP probing, run web asset and JavaScript discovery on the live hosts. Off by default. |
 | `--web-max-requests` | Request budget for the web phase (default: `300`). |
 | `--web-depth` | Crawl depth for the web phase (default: `2`). |
@@ -279,6 +281,9 @@ API mode is a separate subcommand. It performs discovery only: safe methods, no 
 | `--output` | Output directory or report file path (default: `output/<host>/api/`); `-o` is an alias |
 | `--format` | `json`, `markdown`, or `both` (default: `both`) |
 | `--token-env` | Environment variable holding an authorized Bearer token (never printed) |
+| `--paths-file` | Text file with one extra API resource path per line (e.g. `admin/users`); unioned with the built-in categorized dictionary and still bounded by `--max-requests`. File-sourced finds are labelled `paths_file` in the report. |
+| `--no-builtin-paths` | Skip the built-in common-path dictionary; only `--paths-file` resources are probed in black-box mode. |
+| `--harvest-links` | Opt-in: also fetch the base page, `robots.txt`/sitemaps and up to 10 linked JavaScript files to harvest candidate routes (same request budget/scope; labelled `harvest`). Off by default. |
 | `--insecure` | Disable TLS verification (not recommended) |
 | `--version` | Print the version and exit |
 
@@ -397,7 +402,7 @@ output/
     │   │                             #   (summary, apex_records, resolved,
     │   │                             #   unresolved, cname, dangling,
     │   │                             #   takeover_candidates, subzy)
-    │   └── subzy_raw.txt             # Subzy evidence lines
+    │   └── subzy_raw.txt             # Subzy full raw stdout (+ stderr tail)
     ├── http/
     │   ├── live_hosts.txt
     │   ├── httpx.json
@@ -475,16 +480,17 @@ The web report contains:
 
 ### Module status
 
-Every module reports one of four statuses in `run_summary.json`:
+Every module reports one of five statuses in `run_summary.json`:
 
 | Status | Meaning |
 | --- | --- |
 | `COMPLETED` | Finished successfully |
-| `PARTIAL` | Finished, but one or more sub-sources failed or the work was cut short |
+| `PARTIAL` | Finished, but one or more sub-sources failed, parsing was partial, or the work was cut short |
 | `FAILED` | Did not complete; the error is preserved |
 | `SKIPPED` | Intentionally not run, or no actionable targets |
+| `DEGRADED` | Finished via fallback engines, but an optional tool was unavailable (e.g. `katana`/`jsluice` entries in web mode) |
 
-A module that started but never finished is reported as `PARTIAL`, never as success.
+A module that started but never finished is reported as `PARTIAL`, never as success. Entries may also carry a `details` object (for example the detected external-tool version and malformed-line counts), and the process exit code is unchanged: it remains `0` unless the scan itself raises, even when a module is `FAILED`/`PARTIAL` — check `run_summary.json` for the truthful per-module outcome.
 
 ## Design principles
 
@@ -505,15 +511,16 @@ The test suite uses only the Python standard library (`unittest`):
 python -m unittest discover -s tests -v
 ```
 
-All 235 tests pass. No third-party network traffic is generated; integration tests use a real HTTP socket bound to `127.0.0.1`.
+All 435 tests pass. No third-party network traffic is generated; integration tests use a real HTTP socket bound to `127.0.0.1`.
 
-Offline before/after measurements for the concurrency work are in [BENCHMARKS.md](BENCHMARKS.md).
+Offline before/after measurements for the concurrency work can be reproduced with the harness in [`benchmarks/benchmark_core.py`](benchmarks/benchmark_core.py) (point it at two checkouts to compare).
 
 The web test suites cover:
 
 - asset parsing: robots.txt groups/diagnostics, sitemap `urlset`/index/gzip/unsafe XML, security.txt validation/redaction, HTML asset extraction;
 - JavaScript mining: endpoint/route patterns, dynamic values, secret detection/redaction, jsluice parsing, collection deduplication, correlation;
 - safety: scope, private-address/SSRF refusal, redirect blocking, safe methods, budget/response caps, pacing, out-of-scope discovery, Katana/jsluice failure modes;
+- parser reliability: external-tool version probing, Subzy/httpx/subdomain-source fixtures (malformed, partial, nonzero-exit and timeout-salvage cases), `DEGRADED` optional-tool status;
 - reporting: JSON/Markdown assembly, query/context sanitization, Katana/jsluice report generation, report file handling;
 - integration: local robots/sitemaps/security.txt/pages/JS fixture, CLI options, domain-mode `--web` wiring.
 
@@ -529,6 +536,7 @@ The web test suites cover:
 │   │   ├── subdomains.py        # subfinder, assetfinder, crt.sh
 │   │   ├── dns_analysis.py      # resolution, apex records, wildcard, CNAME inspection
 │   │   ├── takeover_verification.py
+│   │   ├── takeover_providers.json # data-driven provider signatures (27)
 │   │   ├── http_probe.py        # httpx + TLS certificate SAN harvesting
 │   │   ├── api/                 # API discovery mode (scope, client, discovery, reporting)
 │   │   └── web/                 # web asset discovery and JavaScript mining
@@ -537,6 +545,7 @@ The web test suites cover:
 │   │       ├── scope.py         # scope + SSRF enforcement
 │   │       ├── urls.py          # URL normalization, classification, redaction
 │   │       ├── http.py          # browser-like scoped HTTP client
+│   │       ├── budget.py        # shared budget coordinator + rate-limiting proxy
 │   │       ├── findings.py      # shared finding model
 │   │       ├── robots.py        # robots.txt parser
 │   │       ├── sitemaps.py      # sitemap discovery + secure XML parsing
@@ -553,13 +562,13 @@ The web test suites cover:
 │       ├── intelligence.py      # host merge, technologies, signals
 │       ├── output_manager.py    # on-disk layout and safe target cleaning
 │       ├── progress_ui.py       # shared Rich stage progress and logging
+│       ├── tool_probe.py        # non-fatal external-tool version probes
 │       └── validator.py         # target validation
 ├── benchmarks/
 │   └── benchmark_core.py        # offline before/after harness
 ├── tests/
 │   └── ...                      # unittest suites for domain, API and web pipelines
 ├── requirements.txt
-├── BENCHMARKS.md
 └── README.md
 ```
 
@@ -602,16 +611,17 @@ Existing files modified:
 ## Limitations
 
 - External tools and their output formats are upstream dependencies; flag or format changes may require parser updates.
-- Active takeover verification covers 20 curated providers. New or regional providers may not be recognized.
-- Subzy output parsing is intentionally conservative and may miss nonstandard findings.
-- API black-box discovery uses a small fixed path/resource set, not a wordlist; it is not a directory brute-forcer.
-- Web discovery is static: it cannot execute JavaScript, so runtime-generated URLs and client-side-only routes may be missed or marked `dynamic`/`unresolved`.
+- Active takeover verification covers 27 curated providers from the bundled `takeover_providers.json` database (signatures verified against the upstream can-i-take-over-xyz dataset; Vercel/Webflow are `medium`-confidence edge cases). Providers whose upstream model is NXDOMAIN-only (e.g. Azure Blob/Elastic Beanstalk) or whose fingerprint is too generic are intentionally excluded — a provider match alone never confirms a takeover. New or regional providers may not be recognized; operators can merge their own signatures via `--takeover-providers-file`.
+- Subzy output parsing is intentionally conservative and may miss nonstandard findings. It validates parsed hostnames against the requested target set, preserves the tool's full stdout in `subzy_raw.txt`, and reports `PARTIAL` (with findings kept) when the process exits nonzero, times out, or emits an unrecognized format. Subzy's `--output` JSON mode wrote `null` in v1.2.0 despite findings, so text parsing remains the integration path.
+- External-tool versions are probed non-fatally before use (recorded under each module's `details.tool` in `run_summary.json`); assetfinder and jsluice expose no version output, so they are recorded as available with an unknown version. Parser failures surface the tool's stderr tail and malformed-line counts instead of silently discarding output.
+- API black-box discovery uses a categorized built-in dictionary (ops/identity/admin/data/query resources, probed resource-major across version prefixes so small budgets reach high-signal paths), not a wordlist; it is not a directory brute-forcer. `--paths-file` extends the dictionary under the same request budget, and `--harvest-links` (off by default) additionally harvests HTML/sitemap/JavaScript routes. Swagger-UI pages' embedded spec URLs are followed through the same scoped client.
+- Web discovery is static: it cannot execute JavaScript, so runtime-generated URLs and client-side-only routes may be missed or marked `dynamic`/`unresolved`. Variable/concat/env-based URL construction is resolved only for same-file `const` bases (cross-file propagation and nested/multiline template literals are not handled); unknown bases stay symbolic (`${BASE}/users`) instead of being invented.
 - Secret detection is heuristic. Values are redacted before reporting and are never validated against a provider, so both false positives and false negatives are possible.
 - jsluice and Katana are optional. Their coverage differs from the native engines, and a missing binary degrades gracefully instead of being installed automatically.
-- Katana runs as a separate process and cannot share the Python HTTP client's token bucket. When both crawlers overlap, the page budget is split and Katana's own `-rl` limit is halved; that flag is the enforced limiter for its side.
-- Certificate SAN harvesting processes certificates, not SAN entries. `--cert-san-limit 0` keeps the previous unlimited behavior; a positive limit marks the certificate phase `PARTIAL` when it truncates work.
+- **Request budgets (web mode).** The `max_requests` budget is one shared hard cap: the native client reserves from a single coordinator, and Katana — a separate process — is routed through a loopback rate-limiting egress proxy (`-proxy`) that reserves from the same coordinator and scope-validates every destination host. Allocations are deterministic: earlier stages draw first on the native side; the crawl page budget is split between engines; Katana's allocated rate is `concurrency` requests/second, enforced by both the proxy token bucket and Katana's own `-rl` (set to the same value); native pacing remains the client delay slots; per-host concurrency is `--web-concurrency`. Consumption per engine is reported in `web_report.json` under `budget.shared_budget`. Caveat, stated plainly: HTTPS traffic reaches the proxy as `CONNECT` tunnels, so the proxy counts/rate-limits *connections*, not the requests inside them — inner-request volume on tunnels is bounded by Katana's `-rl`/`-mdp` and the page split, not by the proxy. Plain-HTTP traffic is counted per request by both engines. The proxy is a budget/scope choke point, not a MITM: it never decrypts traffic, binds loopback only, and lives for one crawl.
+- Certificate SAN harvesting processes certificates (host:port endpoints), not SAN entries. `--cert-san-limit 0` keeps the previous unlimited behavior; a positive limit marks the certificate phase `PARTIAL` when it truncates work, and per-certificate openssl failures are counted separately (`failed`) and also degrade the phase to `PARTIAL`/`FAILED`. Ports beyond 443 are harvested only when listed in `--cert-san-ports`.
 - robots.txt is parsed as intelligence and is not treated as an authorization boundary. Only explicit target scope, the request budget and the crawl limits constrain requests.
-- Certificate SAN harvesting connects to port `443` with `openssl s_client`; hosts serving certificates on other ports are not covered.
+- Certificate SAN harvesting connects with `openssl s_client` to port `443` by default; other ports are covered only when explicitly listed via `--cert-san-ports` (no port scanning is performed).
 - ReconX does not exploit findings. It is a reconnaissance and discovery tool, not a vulnerability scanner.
 
 ## Disclaimer

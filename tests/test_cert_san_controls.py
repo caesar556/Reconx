@@ -36,7 +36,7 @@ class TestCertSanControls(unittest.TestCase):
         lock = threading.Lock()
         state = {"active": 0, "max": 0}
 
-        def fake_details(host):
+        def fake_details(host, port=443):
             with lock:
                 state["active"] += 1
                 state["max"] = max(state["max"], state["active"])
@@ -62,7 +62,7 @@ class TestCertSanControls(unittest.TestCase):
     def test_limit_caps_certificates_not_san_entries(self):
         stats = {}
 
-        def fake_details(host):
+        def fake_details(host, port=443):
             return {f"one.{host}", f"two.{host}"}, {}
 
         with patch.object(

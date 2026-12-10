@@ -206,8 +206,14 @@ def run_katana(
     rate_limit: int = 20,
     crawl_timeout: float = 180.0,
     binary: str = "katana",
+    proxy_url: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Run Katana and return scope-validated crawl records."""
+    """Run Katana and return scope-validated crawl records.
+
+    ``proxy_url`` routes every Katana request through ReconX's local
+    rate-limiting egress proxy (see web/budget.py), which enforces
+    the shared request budget across the native and Katana engines.
+    """
     if shutil.which(binary) is None:
         return {
             "available": False,
@@ -243,6 +249,8 @@ def run_katana(
         # distinct content.  No form filling, no second jsluice pass.
         "-jc", "-xhr", "-fsu", "-fst", "10", "-retry", "1",
     ]
+    if proxy_url:
+        command.extend(["-proxy", proxy_url])
     for seed in valid_seeds:
         command.extend(["-u", seed])
 
@@ -252,13 +260,26 @@ def run_katana(
     timed_out = False
     terminated = False
     killed = False
+    # Go's proxy resolution honors NO_PROXY from the environment,
+    # which would let Katana bypass the rate-limiting proxy for
+    # matching hosts.  Scoped seeds are validated before launch, so
+    # clearing the bypass list for this child is safe and keeps the
+    # shared budget authoritative.
+    child_env = None
+    if proxy_url:
+        child_env = dict(os.environ)
+        child_env["NO_PROXY"] = ""
+        child_env["no_proxy"] = ""
     try:
         process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             start_new_session=True,
+            env=child_env,
         )
         try:
             stdout, stderr = process.communicate(timeout=crawl_timeout)
@@ -422,6 +443,7 @@ def crawl_site(
     rate_limit: int = 20,
     crawl_timeout: float = 180.0,
     progress_callback: Optional[Callable[..., Any]] = None,
+    proxy_url: Optional[str] = None,
 ) -> dict[str, Any]:
     """Run the native crawl and, when available, Katana.
 
@@ -479,6 +501,7 @@ def crawl_site(
                     timeout=getattr(client, "timeout", 10.0),
                     rate_limit=max(1, rate_limit // 2),
                     crawl_timeout=crawl_timeout,
+                    proxy_url=proxy_url,
                 )
             else:
                 katana_result["error"] = "NO_PAGE_BUDGET"

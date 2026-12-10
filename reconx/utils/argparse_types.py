@@ -26,6 +26,30 @@ def bounded_int(minimum, maximum, label):
     return parse
 
 
+def port_list(value):
+    """Parse ``443,8443`` into a deduplicated tuple of valid ports."""
+    ports = []
+    for part in str(value).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            number = int(part)
+        except (TypeError, ValueError):
+            raise argparse.ArgumentTypeError(
+                "cert-san-ports must be comma-separated integers"
+            ) from None
+        if not 1 <= number <= 65535:
+            raise argparse.ArgumentTypeError(
+                "cert-san-ports values must be between 1 and 65535")
+        if number not in ports:
+            ports.append(number)
+    if not ports:
+        raise argparse.ArgumentTypeError(
+            "cert-san-ports must name at least one port")
+    return tuple(ports)
+
+
 def bounded_float(minimum, maximum, label):
     def parse(value):
         try:

@@ -47,9 +47,45 @@ _PROVIDER_PATTERNS = (
     },
     {
         "kind": "slack_token",
-        "regex": re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
+        "regex": re.compile(
+            r"\b(?:xox[baprs]-[0-9A-Za-z-]{10,}|"
+            r"xapp-\d-[A-Z0-9]{10,}-[0-9A-Za-z-]{10,}-[0-9a-f]{32,})\b"
+        ),
         "confidence": "high", "category": "credential",
         "tags": ["slack"],
+    },
+    {
+        "kind": "slack_webhook_url",
+        "regex": re.compile(
+            r"\bhttps://hooks\.slack\.com/services/"
+            r"T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}\b"
+        ),
+        "confidence": "high", "category": "credential",
+        "tags": ["slack", "webhook"],
+    },
+    {
+        "kind": "pypi_token",
+        "regex": re.compile(r"\bpypi-AgEIcHlwaS5vcm[A-Za-z0-9_-]{20,}\b"),
+        "confidence": "high", "category": "credential",
+        "tags": ["pypi"],
+    },
+    {
+        "kind": "stripe_webhook_secret",
+        "regex": re.compile(r"\bwhsec_[0-9A-Za-z]{24,}\b"),
+        "confidence": "high", "category": "credential",
+        "tags": ["stripe", "payment", "webhook"],
+    },
+    {
+        "kind": "google_oauth_client_secret",
+        "regex": re.compile(r"\bGOCSPX-[0-9A-Za-z_-]{20,}\b"),
+        "confidence": "high", "category": "credential",
+        "tags": ["google", "oauth"],
+    },
+    {
+        "kind": "google_oauth_access_token",
+        "regex": re.compile(r"\bya29\.[0-9A-Za-z_-]{20,}\b"),
+        "confidence": "medium", "category": "credential",
+        "tags": ["google", "oauth"],
     },
     {
         "kind": "stripe_secret_key",
@@ -78,6 +114,12 @@ _PROVIDER_PATTERNS = (
         "tags": ["twilio"],
     },
     {
+        "kind": "twilio_api_key_sid",
+        "regex": re.compile(r"\bSK[0-9a-f]{32}\b"),
+        "confidence": "low", "category": "public_identifier",
+        "tags": ["twilio"],
+    },
+    {
         "kind": "jwt",
         "regex": re.compile(
             r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."
@@ -89,7 +131,8 @@ _PROVIDER_PATTERNS = (
     {
         "kind": "private_key",
         "regex": re.compile(
-            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"
+            r"-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY"
+            r"(?: BLOCK)?|ENCRYPTED PRIVATE KEY)-----"
         ),
         "confidence": "high", "category": "credential",
         "tags": ["private_key"],
@@ -131,10 +174,11 @@ _PROVIDER_PATTERNS = (
 )
 
 _GENERIC = re.compile(
-    r"""(?P<keyq>["']?)(?P<key>api[_-]?key|apikey|access[_-]?token|"""
-    r"""auth[_-]?token|refresh[_-]?token|client[_-]?secret|"""
-    r"""secret[_-]?key|private[_-]?key|password|passwd|pwd|token|"""
-    r"""secret|bearer)(?P=keyq)\s*[:=]\s*"""
+    r"""(?P<keyq>["']?)(?P<key>aws[_-]?secret[_-]?access[_-]?key|"""
+    r"""secret[_-]?access[_-]?key|api[_-]?secret|api[_-]?key|apikey|"""
+    r"""access[_-]?token|auth[_-]?token|refresh[_-]?token|"""
+    r"""client[_-]?secret|secret[_-]?key|private[_-]?key|password|"""
+    r"""passwd|pwd|token|secret|bearer)(?P=keyq)\s*[:=]\s*"""
     r"""(?P<quote>["'`])(?P<value>[^"'`\n]{8,256})(?P=quote)""",
     re.IGNORECASE,
 )
@@ -153,6 +197,7 @@ _REPEATED = re.compile(r"^(.)\1{7,}$")
 _KEY_WEIGHTS = {
     "password": 3, "passwd": 3, "pwd": 3,
     "secret": 3, "secret_key": 3, "private_key": 3, "client_secret": 3,
+    "aws_secret_access_key": 3, "secret_access_key": 3, "api_secret": 3,
     "api_key": 2, "apikey": 2, "access_token": 2, "auth_token": 2,
     "refresh_token": 2, "bearer": 1, "token": 1,
 }
@@ -355,7 +400,8 @@ def redact_secret(value: str, kind: str = "generic") -> str:
     if kind == "generic_credential":
         return f"**** [redacted {len(value)} chars]"
     if kind in ("google_api_key", "stripe_publishable_key",
-                "twilio_account_sid", "public_identifier"):
+                "twilio_account_sid", "twilio_api_key_sid",
+                "public_identifier"):
         return value[:8] + "..." if len(value) > 12 else value
     prefix = value[:4]
     return f"{prefix}**** [redacted {len(value)} chars]"
@@ -427,6 +473,10 @@ def _credential_confidence(value: str, key: str = "") -> tuple[str, list[str]]:
     return confidence, reasons
 
 
+def _line_number(text: str, offset: int) -> int:
+    return text.count("\n", 0, max(0, offset)) + 1
+
+
 def _secret_finding(
     *,
     kind: str,
@@ -439,8 +489,21 @@ def _secret_finding(
     tags: Iterable[str],
     timestamp: Optional[str],
     extractor: str = "native",
+    line_number: Optional[int] = None,
 ) -> dict[str, Any]:
     display = redact_secret(raw_value, kind)
+    # ``context`` is the caller's already-redacted snippet around the
+    # match; it is preserved (truncated) as detection evidence.  The
+    # raw value itself never appears here -- only its redacted form,
+    # its fingerprint, and the snippet scrubbed by ``redact_text``.
+    finding_context: dict[str, Any] = {
+        "kind": kind,
+        "redacted": True,
+        "extractor": extractor,
+        "snippet": (context or "")[:240] or None,
+    }
+    if line_number is not None:
+        finding_context["line"] = line_number
     finding = make_finding(
         "js.secret" if category == "credential" else "js.public_identifier",
         display,
@@ -448,13 +511,15 @@ def _secret_finding(
         source_file=source_file,
         source_url=source_url,
         confidence=confidence,
-        context={"kind": kind, "redacted": True, "extractor": extractor},
+        context=finding_context,
         tags=list(tags) + [kind, category, "redacted"],
         timestamp=timestamp,
     )
     finding["kind"] = kind
     finding["category"] = category
     finding["fingerprint"] = _fingerprint(raw_value)
+    if line_number is not None:
+        finding["line_number"] = line_number
     return finding
 
 
@@ -490,11 +555,17 @@ def scan_secrets(
                 ),
                 tags=pattern["tags"],
                 timestamp=timestamp,
+                line_number=_line_number(text, match.start()),
             ))
 
     for match in _GENERIC.finditer(text):
         start, end = match.start(), match.end()
-        if any(left <= start < right for left, right in provider_spans):
+        # True interval overlap: the generic match starts at the key,
+        # the provider span covers only the value, so comparing the
+        # generic start against the provider span never suppressed
+        # the duplicate (previously masked by fingerprint merging).
+        if any(start < right and left < end
+               for left, right in provider_spans):
             continue
         value = match.group("value")
         key = match.group("key").lower().replace("-", "_")
@@ -513,6 +584,7 @@ def scan_secrets(
             context=redact_text(_snippet(text, start, end)),
             tags=[key],
             timestamp=timestamp,
+            line_number=_line_number(text, match.start("value")),
         )
         finding["context"].update({
             "matched_key": key,
@@ -526,6 +598,7 @@ def scan_secrets(
     def add_indicator(kind: str, value: str, confidence: str,
                       start: int, end: int,
                       tags: Iterable[str]) -> None:
+        line_number = _line_number(text, start)
         finding = make_finding(
             "js.indicator",
             value,
@@ -535,12 +608,14 @@ def scan_secrets(
             confidence=confidence,
             context={
                 "snippet": redact_text(_snippet(text, start, end)),
+                "line": line_number,
             },
             tags=list(tags) + [kind],
             timestamp=timestamp,
         )
         finding["kind"] = kind
         finding["fingerprint"] = _fingerprint(value)
+        finding["line_number"] = line_number
         indicators.append(finding)
 
     for match in _PRIVATE_IP.finditer(text):

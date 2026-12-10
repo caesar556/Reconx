@@ -53,9 +53,14 @@ class _Baseline:
 
 
 class BlackBoxDiscoverer:
-    def __init__(self, client: ApiHttpClient, full_url_builder: Any):
+    def __init__(self, client: ApiHttpClient, full_url_builder: Any,
+                 source: str = "common_paths"):
         self.client = client
         self._build = full_url_builder
+        # Default provenance for probed candidates; ``discover`` can
+        # override per path via ``candidate_sources`` (e.g. built-in
+        # dictionary vs operator paths file vs harvested links).
+        self.source = source
 
     def _probe_baselines(self) -> dict[str, _Baseline]:
         token = secrets.token_hex(6)
@@ -118,13 +123,18 @@ class BlackBoxDiscoverer:
 
     def discover(self, candidate_paths: list[str],
                  known_paths: Optional[set[str]] = None,
-                 progress_callback: Optional[Callable[[dict[str, Any]], None]] = None) \
+                 progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+                 candidate_sources: Optional[dict[str, str]] = None) \
             -> dict[str, Any]:
         known = {normalize_path(p) for p in (known_paths or set())}
         # Known/documented paths are not probed here; excluding them
         # from the total keeps the progress bar honest.
         paths = [normalize_path(p) for p in candidate_paths
                  if normalize_path(p) not in known]
+        sources_by_path = {
+            normalize_path(p): str(s)
+            for p, s in (candidate_sources or {}).items()
+        }
         baselines = self._probe_baselines()
         endpoints: list[dict[str, Any]] = []
         attempts: list[dict[str, Any]] = []
@@ -192,12 +202,14 @@ class BlackBoxDiscoverer:
                 attempt["result"] = "POTENTIAL"
 
             result = candidate["result"]
+            source_label = sources_by_path.get(normalized, self.source)
+            attempt["source"] = source_label
             analysis = analyze_response(result.body,
                                         content_type=result.content_type,
                                         status=result.status)
             methods = [candidate.get("proved_by") or result.method]
             evidence: list[dict[str, Any]] = [{
-                "source": "common_paths",
+                "source": source_label,
                 "provenance": url,
                 "status": result.status,
                 "classification": result.classification,
@@ -212,7 +224,7 @@ class BlackBoxDiscoverer:
                 if probe.status is None:
                     continue
                 evidence.append({
-                    "source": "common_paths",
+                    "source": source_label,
                     "provenance": url,
                     "status": probe.status,
                     "classification": probe.classification,
@@ -231,7 +243,7 @@ class BlackBoxDiscoverer:
                         detect_from_response(probe.status, probe.headers,
                                              source="observed_response"))
             endpoint = make_endpoint(
-                normalized, methods, source="common_paths",
+                normalized, methods, source=source_label,
                 full_url=url, status=result.status,
                 content_type=result.content_type or None,
                 confidence=candidate["confidence"],

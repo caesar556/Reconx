@@ -414,12 +414,21 @@ def _invoke(command: list[str], cwd: Path,
             cwd=str(cwd),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
-    except subprocess.TimeoutExpired:
-        return "", {"error": "JSLUICE_TIMEOUT",
-                    "detail": f"jsluice exceeded {timeout:g}s"}
+    except subprocess.TimeoutExpired as timeout_error:
+        # Salvage partial stdout (Katana/httpx parity): a timeout
+        # rarely loses everything the tool already extracted.
+        salvaged = getattr(timeout_error, "stdout", None) or ""
+        if isinstance(salvaged, bytes):
+            salvaged = salvaged.decode("utf-8", errors="replace")
+        return str(salvaged), {
+            "error": "JSLUICE_TIMEOUT",
+            "detail": f"jsluice exceeded {timeout:g}s",
+        }
     except FileNotFoundError:
         return "", {"error": "JSLUICE_NOT_FOUND",
                     "detail": "binary disappeared during execution"}
@@ -444,6 +453,7 @@ def summarize_jsluice(result: dict[str, Any]) -> dict[str, Any]:
         "endpoints": stats.get("endpoints", 0),
         "secrets": stats.get("secrets", 0),
         "out_of_scope": stats.get("out_of_scope", 0),
+        "malformed": stats.get("malformed", 0),
         "partial": bool(result.get("partial")),
         "error": result.get("error"),
     }

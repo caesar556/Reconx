@@ -44,6 +44,7 @@ error_console = Console(stderr=True)
 _STAGE_LABELS = {
     "documentation": "Documentation probes",
     "documented": "Documented endpoints",
+    "harvest": "Link harvest",
     "black_box": "Black-box paths",
     "reporting": "Reports",
 }
@@ -124,6 +125,19 @@ def build_api_parser() -> argparse.ArgumentParser:
                              "Bearer token (never printed)")
     parser.add_argument("--insecure", action="store_true",
                         help="Disable TLS verification (not recommended)")
+    parser.add_argument("--paths-file", dest="paths_file", default=None,
+                        help="Text file with one extra API resource path "
+                             "per line (e.g. admin/users); unioned with "
+                             "the built-in dictionary, still bounded by "
+                             "--max-requests")
+    parser.add_argument("--no-builtin-paths", action="store_true",
+                        help="Skip the built-in common-path dictionary "
+                             "(only --paths-file resources are probed)")
+    parser.add_argument("--harvest-links", action="store_true",
+                        help="Opt-in: also fetch the base page, "
+                             "robots.txt/sitemaps and linked JavaScript "
+                             "to harvest candidate routes (consumes the "
+                             "same request budget)")
     return parser
 
 
@@ -211,6 +225,9 @@ def run_api_cli(argv: list[str] | None = None) -> int:
                 delay=args.delay, output_dir=output, report_format=args.format,
                 token_env=args.token_env, verify_tls=not args.insecure,
                 max_response_bytes=API_DEFAULT_MAX_RESPONSE_BYTES,
+                common_paths_path=args.paths_file,
+                use_builtin_paths=not args.no_builtin_paths,
+                harvest_links=args.harvest_links,
                 execution_tracker=tracker, progress_callback=ui.handle)
     except ScopeError as error:
         parser.error(str(error))

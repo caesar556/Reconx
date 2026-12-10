@@ -20,14 +20,17 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from reconx.modules.api.discovery.common_paths import (
+    COMMON_RESOURCES,
     DOCUMENTATION_PATHS,
     build_candidate_paths,
+    load_paths_file,
 )
 from reconx.modules.api.discovery.documentation import (
     DocumentationDiscovery,
     parse_spec_text,
 )
 from reconx.modules.api.discovery.endpoint_discovery import BlackBoxDiscoverer
+from reconx.modules.api.discovery.harvest import Harvester
 from reconx.modules.api.http_client import ApiHttpClient
 from reconx.modules.api.intelligence.auth_detector import (
     detect_from_response,
@@ -135,7 +138,10 @@ def run_api_discovery(base_url: str, *, spec_path: Any = None,
                       transport: Optional[Callable[..., Any]] = None,
                       sleeper: Callable[[float], None] = time.sleep,
                       probe_documented: bool = True,
-                      max_response_bytes: int = 1_000_000) -> dict[str, Any]:
+                      max_response_bytes: int = 1_000_000,
+                      common_paths_path: Any = None,
+                      use_builtin_paths: bool = True,
+                      harvest_links: bool = False) -> dict[str, Any]:
     """Run hybrid API discovery and return the report dict.
 
     ``progress_callback`` receives plain dict events
@@ -172,6 +178,8 @@ def run_api_discovery(base_url: str, *, spec_path: Any = None,
             tracker.partial(name, detail)
         elif status == "SKIPPED":
             tracker.skip(name, detail)
+        elif status == "DEGRADED":
+            tracker.degraded(name, detail)
 
     def emit(event: str, stage: str, **fields: Any) -> None:
         """Publish a UI-agnostic progress event.
@@ -365,11 +373,109 @@ def run_api_discovery(base_url: str, *, spec_path: Any = None,
     emit("stage_end", "documented", status=intelligence_status,
          detail=intelligence_detail)
 
+    # -- Stage 2b (opt-in): harvest links/JS/sitemap routes -------------
+    harvest_result: dict[str, Any] = {
+        "candidates": {}, "attempts": [], "stats": {},
+        "budget_exhausted": False,
+    }
+    if harvest_links:
+        if tracker is not None:
+            tracker.start("api_harvest")
+        emit("stage_start", "harvest")
+        try:
+            harvest_result = Harvester(client, scope).harvest()
+            harvest_found = sum(
+                1 for a in harvest_result.get("attempts") or []
+                if a.get("result") == "FOUND"
+            )
+            harvest_failed = sum(
+                1 for a in harvest_result.get("attempts") or []
+                if a.get("result") not in ("FOUND", "SKIPPED_BUDGET")
+            )
+            if harvest_result.get("budget_exhausted"):
+                harvest_status = "PARTIAL"
+                harvest_detail = "request budget exhausted during harvest"
+            elif harvest_failed and harvest_found:
+                harvest_status = "PARTIAL"
+                harvest_detail = (
+                    f"{harvest_failed} harvest fetch(es) failed")
+            elif harvest_failed and not harvest_found:
+                harvest_status = "FAILED"
+                harvest_detail = "all harvest fetches failed"
+            else:
+                harvest_status = "COMPLETED"
+                harvest_detail = None
+        except Exception as error:  # harvesting must never abort discovery
+            harvest_status = "FAILED"
+            harvest_detail = str(error)
+            errors.append({"stage": "api_harvest",
+                           "error": type(error).__name__,
+                           "detail": str(error)[:300]})
+            logger.warning("Link harvesting failed: %s", error)
+        track("api_harvest", harvest_status, harvest_detail)
+        emit("stage_end", "harvest", status=harvest_status,
+             detail=harvest_detail,
+             total=len(harvest_result.get("candidates") or {}))
+    else:
+        track("api_harvest", "SKIPPED", "harvesting disabled")
+
     # -- Stage 3: black-box common paths ---------------------------------
     if tracker is not None:
         tracker.start("api_black_box")
     known_paths = {normalize_path(e["path"]) for e in all_endpoints if e.get("path")}
-    candidates = build_candidate_paths(scope.base_path)
+
+    # Dictionary resources: built-ins (unless disabled) plus the
+    # operator paths file (unioned, deduplicated by the builder).
+    # A broken paths file is recorded and non-fatal, like --spec.
+    file_resources: tuple[str, ...] = ()
+    paths_file_info: dict[str, Any] = {
+        "path": str(common_paths_path) if common_paths_path else None,
+        "accepted": 0, "skipped": 0, "result": None,
+    }
+    if common_paths_path:
+        try:
+            file_resources, file_stats = load_paths_file(common_paths_path)
+            paths_file_info.update(file_stats)
+            paths_file_info["result"] = "FOUND"
+        except Exception as error:
+            paths_file_info["result"] = "FAILED"
+            paths_file_info["error"] = type(error).__name__
+            paths_file_info["detail"] = str(error)[:300]
+            errors.append({"stage": "api_black_box",
+                           "error": type(error).__name__,
+                           "detail": str(error)[:300]})
+            logger.warning("Common paths file failed: %s", error)
+
+    builtin_resources = COMMON_RESOURCES if use_builtin_paths else ()
+    resources = tuple(dict.fromkeys(builtin_resources + file_resources))
+    candidates = build_candidate_paths(scope.base_path, resources=resources)
+    # Per-candidate provenance: paths-file resources keep their own
+    # label even when they collide with a built-in path shape;
+    # harvested paths (checked first) win on collision.
+    candidate_sources: dict[str, str] = {}
+    if common_paths_path and file_resources:
+        builtin_paths = {
+            normalize_path(p) for p in build_candidate_paths(
+                scope.base_path, resources=builtin_resources)
+        }
+        for path in build_candidate_paths(scope.base_path,
+                                          resources=file_resources):
+            normalized = normalize_path(path)
+            if normalized not in builtin_paths:
+                candidate_sources[normalized] = "paths_file"
+    # Harvested routes are target-specific evidence, unlike the
+    # dictionary's generic guesses: probe them first so a default
+    # budget reaches them instead of dying in the dictionary tail.
+    harvested_paths = [
+        normalize_path(p) for p in (harvest_result.get("candidates") or {})
+    ]
+    if harvested_paths:
+        harvested_set = set(harvested_paths)
+        candidates = harvested_paths + [
+            p for p in candidates if normalize_path(p) not in harvested_set
+        ]
+        for harvested_path in harvested_paths:
+            candidate_sources[harvested_path] = "harvest"
     pending_candidates = len([p for p in candidates
                               if normalize_path(p) not in known_paths])
     emit("stage_start", "black_box", total=pending_candidates)
@@ -380,12 +486,15 @@ def run_api_discovery(base_url: str, *, spec_path: Any = None,
     bb_detail: Any = None
     if not candidates:
         bb_status, bb_detail = "SKIPPED", "no candidates"
+    elif paths_file_info["result"] == "FAILED" and not resources:
+        bb_status, bb_detail = "SKIPPED", "paths file failed; no resources"
     else:
         try:
             discoverer = BlackBoxDiscoverer(client, builder)
             blackbox_result = discoverer.discover(
                 candidates, known_paths=known_paths,
-                progress_callback=progress_callback)
+                progress_callback=progress_callback,
+                candidate_sources=candidate_sources)
             all_endpoints.extend(blackbox_result.get("endpoints") or [])
             attempts = blackbox_result.get("attempts") or []
             failures = [a for a in attempts if a.get("error")]
@@ -441,7 +550,7 @@ def run_api_discovery(base_url: str, *, spec_path: Any = None,
         bb_state = sub_statuses.get("api_black_box", {}).get("status")
         stage_statuses = [sub_statuses.get(name, {}).get("status")
                           for name in ("api_documentation", "api_intelligence",
-                                       "api_black_box")]
+                                       "api_harvest", "api_black_box")]
         if not all_endpoints and doc_state == "FAILED" and bb_state == "FAILED":
             overall = "FAILED"
         elif any(status in ("PARTIAL", "FAILED") for status in stage_statuses):
@@ -469,7 +578,13 @@ def run_api_discovery(base_url: str, *, spec_path: Any = None,
                                     if e.get("confirmed")]),
         "token_provided": client.token_provided,
         "verify_tls": verify_tls,
+        "max_requests": max_requests,
         "methods": _method_histogram(all_endpoints),
+        "common_paths_file_resources": len(file_resources),
+        "common_paths_file_result": paths_file_info.get("result"),
+        "builtin_paths_enabled": use_builtin_paths,
+        "harvest_enabled": harvest_links,
+        "harvested_candidates": len(harvest_result.get("candidates") or {}),
     }
     target = {
         "base_url": scope.base_url,
@@ -491,6 +606,14 @@ def run_api_discovery(base_url: str, *, spec_path: Any = None,
         "baseline_status": blackbox_result.get("baseline_status"),
         "stop_reason": blackbox_result.get("stop_reason"),
         "documentation_stop_reason": documentation_result.get("stop_reason"),
+        "common_paths_file": paths_file_info,
+        "builtin_paths_enabled": use_builtin_paths,
+        "harvest": {
+            "enabled": harvest_links,
+            "attempts": harvest_result.get("attempts") or [],
+            "stats": harvest_result.get("stats") or {},
+            "candidates": sorted(harvest_result.get("candidates") or {}),
+        },
     }
     report = build_json_report(
         target, summary, sub_statuses, documentation_out, all_endpoints,

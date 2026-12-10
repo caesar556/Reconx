@@ -30,6 +30,10 @@ class TestParallelSubdomainSources(unittest.TestCase):
         sync = _Barrier()
 
         def fake_run(command, **kwargs):
+            # Version probes are pre-flight diagnostics, not the
+            # concurrent source execution under test.
+            if any(arg in command for arg in ("-version", "--version", "version")):
+                return _completed(command, "")
             sync.wait()
             return _completed(command, f"{command[0]}.example.com\n")
 

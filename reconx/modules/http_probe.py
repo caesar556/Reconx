@@ -24,6 +24,7 @@ from reconx.utils.intelligence import (
     validate_cert_san_records,
 )
 from reconx.utils.output_manager import HTTP_ARTIFACTS
+from reconx.utils.tool_probe import probe_tool_version, stderr_tail, tool_details
 
 if TYPE_CHECKING:
     from reconx.utils.execution_status import ModuleExecutionTracker
@@ -31,9 +32,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _cert_details_for_host(host):
-    """Return (SAN names, certificate metadata) for the cert host serves.
+def _cert_details_for_host(host, port=443):
+    """Return (SAN names, certificate metadata, ok) for one endpoint.
 
+    ``ok`` is False when no certificate could be harvested (openssl
+    failure, timeout, or no certificate presented) so callers can
+    count failures instead of reading them as empty results.
     Metadata (subject/issuer/notBefore/notAfter) is included only
     when openssl reports it; missing values stay absent.
     """
@@ -42,24 +46,26 @@ def _cert_details_for_host(host):
         process = subprocess.run(
             [
                 "openssl", "s_client",
-                "-connect", f"{host}:443",
+                "-connect", f"{host}:{int(port)}",
                 "-servername", host,
                 "-showcerts",
             ],
             input="",
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=8,
         )
 
         pem_match = re.search(
             r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
-            process.stdout,
+            process.stdout or "",
             re.DOTALL,
         )
 
         if not pem_match:
-            return set(), {}
+            return set(), {}, False
 
         cert_process = subprocess.run(
             [
@@ -70,10 +76,14 @@ def _cert_details_for_host(host):
             input=pem_match.group(0),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
+        if cert_process.returncode != 0:
+            return set(), {}, False
     except (OSError, subprocess.TimeoutExpired):
-        return set(), {}
+        return set(), {}, False
 
     output = cert_process.stdout or ""
     names = {
@@ -87,7 +97,48 @@ def _cert_details_for_host(host):
         key = key.strip().lower()
         if sep and key in ("subject", "issuer", "notbefore", "notafter"):
             metadata[key] = value.strip()
-    return names, metadata
+    return names, metadata, True
+
+
+def _cert_targets(records, ports):
+    """Unique (host, port) TLS endpoints among HTTPS records.
+
+    Ports are explicit operator configuration: by default only 443
+    endpoints are harvested (the historical behavior); additional
+    ports are included only when configured via ``--cert-san-ports``.
+    """
+    allowed = {int(port) for port in ports}
+    targets = set()
+    for record in records:
+        if record.get("scheme") != "https":
+            continue
+        parsed = urlparse(record.get("url", ""))
+        host = parsed.hostname
+        if not host:
+            continue
+        port = record.get("port") or parsed.port or 443
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            continue
+        if port in allowed:
+            targets.add((host, port))
+    return sorted(targets)
+
+
+def _fetch_cert_details(target):
+    """_cert_details_for_host normalized to (names, metadata, ok).
+
+    Test doubles and older callers may return a 2-tuple; those count
+    as successful fetches (the historical contract).
+    """
+    host, port = target
+    result = _cert_details_for_host(host, port)
+    if isinstance(result, tuple) and len(result) == 3:
+        names, certificate, ok = result
+        return names or set(), certificate or {}, bool(ok)
+    names, certificate = result
+    return names or set(), certificate or {}, True
 
 
 def _harvest_cert_sans_detailed(
@@ -96,6 +147,7 @@ def _harvest_cert_sans_detailed(
     workers=CERT_SAN_DEFAULT_WORKERS,
     limit=CERT_SAN_DEFAULT_LIMIT,
     stats=None,
+    ports=(443,),
 ):
     """
     Harvest certificate SANs with provenance from unique HTTPS hosts.
@@ -106,16 +158,22 @@ def _harvest_cert_sans_detailed(
     and (hostname, discovered_from) deduplication.  The plain list
     preserves the cert_sans.txt backward-compatible output.
 
-    ``limit`` caps the number of certificates (hosts) processed, not
-    the number of SAN entries; 0 means no limit.  ``stats`` is filled
-    for the caller's execution-status reporting.
+    ``limit`` caps the number of certificates (host:port endpoints)
+    processed, not the number of SAN entries; 0 means no limit.
+    ``ports`` is the explicit TLS port allowlist (default ``(443,)``).
+    ``stats`` is filled for the caller's execution-status reporting:
+    hosts (discovered endpoints), processed, skipped (limit),
+    failed (openssl produced no certificate) and san_names are kept
+    separate so truncated/failed harvesting is visible as PARTIAL.
     """
 
     if stats is None:
         stats = {}
+    ports = tuple(int(port) for port in (ports or (443,)))
     stats.update({
-        "hosts": 0, "processed": 0, "skipped": 0,
+        "hosts": 0, "processed": 0, "skipped": 0, "failed": 0,
         "san_names": 0, "provenance": 0, "unavailable": None,
+        "ports": list(ports),
     })
 
     if not shutil.which("openssl"):
@@ -123,40 +181,32 @@ def _harvest_cert_sans_detailed(
         stats["unavailable"] = "OPENSSL_NOT_FOUND"
         return [], []
 
-    hosts = sorted({
-        urlparse(record.get("url", "")).hostname
-        for record in records
-        if record.get("scheme") == "https"
-        and urlparse(record.get("url", "")).hostname
-    })
-    stats["hosts"] = len(hosts)
+    targets = _cert_targets(records, ports)
+    stats["hosts"] = len(targets)
 
-    if not hosts:
+    if not targets:
         return [], []
 
     if limit and limit > 0:
-        selected_hosts = hosts[:limit]
-        stats["skipped"] = len(hosts) - len(selected_hosts)
+        selected = targets[:limit]
+        stats["skipped"] = len(targets) - len(selected)
     else:
-        selected_hosts = hosts
-    stats["processed"] = len(selected_hosts)
+        selected = targets
+    stats["processed"] = len(selected)
 
     candidates: list[dict[str, Any]] = []
 
     with ThreadPoolExecutor(
-        max_workers=max(1, min(int(workers), len(selected_hosts)))
+        max_workers=max(1, min(int(workers), len(selected)))
     ) as executor:
-        details_by_host = dict(
-            zip(
-                selected_hosts,
-                executor.map(_cert_details_for_host, selected_hosts),
-            )
-        )
+        fetched = list(executor.map(_fetch_cert_details, selected))
 
-    for discovered_from in selected_hosts:
-        names, certificate = details_by_host.get(
-            discovered_from, (set(), {})
-        )
+    for (discovered_from, _port), (names, certificate, ok) in zip(
+        selected, fetched
+    ):
+        if not ok:
+            stats["failed"] += 1
+            continue
         for name in sorted(names):
             candidates.append(
                 {
@@ -191,6 +241,14 @@ def _clear_http_artifacts(output_dir) -> None:
         (base / name).unlink(missing_ok=True)
 
 
+def _salvage_timeout_stdout(timeout_error) -> str:
+    """Best-effort stdout from a timed-out httpx batch (str or bytes)."""
+    salvaged = getattr(timeout_error, "stdout", None) or ""
+    if isinstance(salvaged, bytes):
+        return salvaged.decode("utf-8", errors="replace")
+    return str(salvaged)
+
+
 def run_httpx(
     subdomains,
     progress_callback=None,
@@ -201,6 +259,7 @@ def run_httpx(
     skip_cert_sans=False,
     cert_san_workers=CERT_SAN_DEFAULT_WORKERS,
     cert_san_limit=CERT_SAN_DEFAULT_LIMIT,
+    cert_san_ports=(443,),
     execution_tracker: Optional["ModuleExecutionTracker"] = None
 ):
     """
@@ -230,6 +289,10 @@ def run_httpx(
     completed = 0
     batch_failed = False
     batch_error: Optional[str] = None
+    malformed_lines = 0
+    # Non-fatal diagnostic: distinguishes a missing/unsupported httpx
+    # from "no live hosts" when the batch output cannot be parsed.
+    httpx_probe = probe_tool_version("httpx")
 
     logger.info("Running httpx on %d subdomains...", total)
 
@@ -250,13 +313,15 @@ def run_httpx(
                 ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 start_new_session=True
             )
 
             try:
-                stdout, _ = process.communicate(
+                stdout, stderr = process.communicate(
                     input="\n".join(batch),
                     timeout=timeout
                 )
@@ -280,30 +345,46 @@ def run_httpx(
                     )
                 raise
 
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as timeout_error:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
 
                 process.wait()
+                # Salvage whatever the timed-out batch already emitted
+                # (same preservation Katana gets) instead of discarding
+                # it: partial stdout is parsed below, then the batch
+                # failure is recorded.
+                stdout = _salvage_timeout_stdout(timeout_error)
+                stderr = ""
 
                 batch_failed = True
                 batch_error = "HTTPx batch timed out"
                 logger.warning("HTTPx batch timed out.")
-                break
 
             if process.returncode != 0:
                 batch_failed = True
-                batch_error = f"HTTPx exited with code {process.returncode}"
+                if not batch_error:
+                    batch_error = (
+                        f"HTTPx exited with code {process.returncode}"
+                    )
+                tail = stderr_tail(stderr)
+                if tail and tail not in (batch_error or ""):
+                    batch_error = f"{batch_error}: {tail}"
                 logger.warning(
-                    "HTTPx exited with code %s", process.returncode
+                    "HTTPx exited with code %s (%s)",
+                    process.returncode, batch_error,
                 )
-                break
+                if not stdout:
+                    break
 
             # Collect live hosts: JSON records when -json is honored,
-            # plain lines as fallback for older httpx versions/stubs
-            for line in stdout.splitlines():
+            # plain lines as fallback for older httpx versions/stubs.
+            # Anything else is counted as malformed and skipped --
+            # never invented into a fake host, never allowed to crash
+            # the parser (e.g. a JSON string/number line).
+            for line in (stdout or "").splitlines():
 
                 line = line.strip()
 
@@ -313,11 +394,27 @@ def run_httpx(
                 try:
                     record = json.loads(line)
                 except json.JSONDecodeError:
+                    record = None
+
+                if record is None:
+                    candidate = line.split()[0]
+                    hostname = (
+                        urlparse(candidate).hostname
+                        if "://" in candidate or "/" in candidate
+                        else candidate
+                    )
+                    if not hostname or "." not in hostname \
+                            or hostname.startswith("."):
+                        malformed_lines += 1
+                        continue
                     record = {"url": line}
+                elif not isinstance(record, dict):
+                    malformed_lines += 1
+                    continue
 
                 records.append(record)
 
-                url = record.get("url", line)
+                url = record.get("url") or line
                 status = record.get("status_code")
                 display = f"{url} [{status}]" if status else url
 
@@ -333,12 +430,21 @@ def run_httpx(
                     len(live_hosts)
                 )
 
+            if batch_failed:
+                break
+
         # A phase that failed before producing any record leaves its
         # artifacts absent (they were cleared above): writing empty files
         # would make a failed run look like a successful empty scan.
+        parse_details = {
+            "tool": tool_details(httpx_probe),
+            "malformed_lines": malformed_lines,
+        }
         if batch_failed and not records:
             if execution_tracker is not None:
-                execution_tracker.fail("http_probe", error=batch_error)
+                execution_tracker.fail(
+                    "http_probe", error=batch_error, details=parse_details
+                )
             logger.warning(
                 "HTTP probing produced no results: %s", batch_error
             )
@@ -377,27 +483,64 @@ def run_httpx(
                     workers=cert_san_workers,
                     limit=cert_san_limit,
                     stats=san_stats,
+                    ports=cert_san_ports,
                 )
                 if execution_tracker is not None:
+                    # Coverage is reported separately from SAN yield:
+                    # processed/skipped/failed certificates are
+                    # distinct from discovered SAN entries.
+                    san_details = {
+                        key: san_stats.get(key)
+                        for key in (
+                            "hosts", "processed", "skipped", "failed",
+                            "san_names", "provenance", "ports",
+                        )
+                    }
+                    failed_count = int(san_stats.get("failed") or 0)
+                    processed_count = int(
+                        san_stats.get("processed") or 0)
                     if san_stats.get("unavailable"):
                         execution_tracker.skip(
-                            "cert_sans", error=san_stats["unavailable"]
+                            "cert_sans", error=san_stats["unavailable"],
+                            details=san_details,
                         )
-                    elif not san_stats.get("processed"):
+                    elif not processed_count:
                         execution_tracker.skip(
-                            "cert_sans", error="NO_HTTPS_HOSTS"
+                            "cert_sans", error="NO_HTTPS_HOSTS",
+                            details=san_details,
                         )
-                    elif san_stats.get("skipped"):
-                        execution_tracker.partial(
+                    elif failed_count and failed_count >= processed_count:
+                        execution_tracker.fail(
                             "cert_sans",
                             error=(
+                                "CERT_SAN_ALL_FAILED: "
+                                f"{failed_count} certificate(s) "
+                                "could not be harvested"
+                            ),
+                            details=san_details,
+                        )
+                    elif san_stats.get("skipped") or failed_count:
+                        problems = []
+                        if san_stats.get("skipped"):
+                            problems.append(
                                 "CERT_SAN_LIMIT_REACHED: "
                                 f"{san_stats['skipped']} certificate(s) "
                                 "not processed"
-                            ),
+                            )
+                        if failed_count:
+                            problems.append(
+                                "CERT_SAN_FAILURES: "
+                                f"{failed_count} certificate(s) "
+                                "could not be harvested"
+                            )
+                        execution_tracker.partial(
+                            "cert_sans",
+                            error="; ".join(problems),
+                            details=san_details,
                         )
                     else:
-                        execution_tracker.complete("cert_sans")
+                        execution_tracker.complete(
+                            "cert_sans", details=san_details)
 
                 (output_path / HTTP_ARTIFACTS["cert_sans"]).write_text(
                     "\n".join(cert_sans) + ("\n" if cert_sans else ""),
@@ -448,12 +591,25 @@ def run_httpx(
         if execution_tracker is not None:
             if batch_failed and records:
                 execution_tracker.partial(
-                    "http_probe", error=batch_error
+                    "http_probe", error=batch_error, details=parse_details
                 )
             elif batch_failed:
-                execution_tracker.fail("http_probe", error=batch_error)
+                execution_tracker.fail(
+                    "http_probe", error=batch_error, details=parse_details
+                )
+            elif malformed_lines:
+                execution_tracker.partial(
+                    "http_probe",
+                    error=(
+                        f"MALFORMED_OUTPUT: {malformed_lines} line(s) "
+                        "could not be parsed"
+                    ),
+                    details=parse_details,
+                )
             else:
-                execution_tracker.complete("http_probe")
+                execution_tracker.complete(
+                    "http_probe", details=parse_details
+                )
 
         logger.info("HTTP probing completed.")
         logger.info("Processed: %d/%d", completed, total)
@@ -464,7 +620,10 @@ def run_httpx(
     except FileNotFoundError as error:
         logger.warning("httpx is not installed or not in PATH.")
         if execution_tracker is not None:
-            execution_tracker.fail("http_probe", error)
+            execution_tracker.fail(
+                "http_probe", error,
+                details={"tool": tool_details(httpx_probe)},
+            )
         return []
 
     except KeyboardInterrupt:

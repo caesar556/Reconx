@@ -1,0 +1,380 @@
+{
+  "providers": [
+    {
+      "provider": "aws_s3",
+      "cname_patterns": [
+        "*.s3.amazonaws.com",
+        "*.s3-external-1.amazonaws.com",
+        "*.s3-accelerate.amazonaws.com",
+        "*.s3-*.amazonaws.com",
+        "*.s3.*.amazonaws.com"
+      ],
+      "body_markers": [
+        "NoSuchBucket",
+        "The specified bucket does not exist"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://github.com/EdOverflow/can-i-take-over-xyz/blob/master/fingerprints.json"
+    },
+    {
+      "provider": "github_pages",
+      "cname_patterns": [
+        ".github.io"
+      ],
+      "body_markers": [
+        "There isn't a GitHub Pages site here",
+        "There isn’t a GitHub Pages site here"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://github.com/EdOverflow/can-i-take-over-xyz/blob/master/fingerprints.json"
+    },
+    {
+      "provider": "gitlab_pages",
+      "cname_patterns": [
+        ".gitlab.io"
+      ],
+      "body_markers": [
+        "The page you're looking for could not be found",
+        "The page you’re looking for could not be found"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://github.com/EdOverflow/can-i-take-over-xyz/blob/master/fingerprints.json"
+    },
+    {
+      "provider": "heroku",
+      "cname_patterns": [
+        ".herokuapp.com",
+        ".herokussl.com",
+        ".herokudns.com"
+      ],
+      "body_markers": [
+        "No such app"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://github.com/EdOverflow/can-i-take-over-xyz/blob/master/fingerprints.json"
+    },
+    {
+      "provider": "shopify",
+      "cname_patterns": [
+        ".myshopify.com"
+      ],
+      "body_markers": [
+        "Sorry, this shop is currently unavailable"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://medium.com/@thebuckhacker/how-to-do-55-000-subdomain-takeover-in-a-blink-of-an-eye-a94954c3fc75"
+    },
+    {
+      "provider": "bitbucket",
+      "cname_patterns": [
+        ".bitbucket.io"
+      ],
+      "body_markers": [
+        "Repository not found"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://github.com/EdOverflow/can-i-take-over-xyz/blob/master/fingerprints.json"
+    },
+    {
+      "provider": "fastly",
+      "cname_patterns": [
+        ".fastly.net",
+        ".global.ssl.fastly.net",
+        ".fastlylb.net"
+      ],
+      "body_markers": [
+        "Fastly error: unknown domain"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://github.com/EdOverflow/can-i-take-over-xyz/blob/master/fingerprints.json"
+    },
+    {
+      "provider": "azure_webapp",
+      "cname_patterns": [
+        ".azurewebsites.net",
+        ".cloudapp.net",
+        ".cloudapp.azure.com",
+        ".trafficmanager.net",
+        ".azurefd.net"
+      ],
+      "body_markers": [
+        "Error 404 - Web app not found",
+        "404 Web Site not found"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://github.com/EdOverflow/can-i-take-over-xyz/blob/master/fingerprints.json"
+    },
+    {
+      "provider": "pantheon",
+      "cname_patterns": [
+        ".pantheonsite.io",
+        ".pantheon.io"
+      ],
+      "body_markers": [
+        "The gods are wise, but do not know of the site which you seek"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://pantheon.io/docs/guides/domains/custom-domains"
+    },
+    {
+      "provider": "tumblr",
+      "cname_patterns": [
+        ".tumblr.com"
+      ],
+      "body_markers": [
+        "There's nothing here.",
+        "There’s nothing here.",
+        "Whatever you were looking for doesn't currently exist at this address."
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://www.tumblr.com/docs/en/custom_domains"
+    },
+    {
+      "provider": "zendesk",
+      "cname_patterns": [
+        ".zendesk.com"
+      ],
+      "body_markers": [
+        "Help Center Closed"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://support.zendesk.com/hc/en-us/articles/203664356-Changing-the-address-of-your-Help-Center-subdomain-host-mapping-"
+    },
+    {
+      "provider": "intercom",
+      "cname_patterns": [
+        ".intercom.help",
+        ".intercom.io"
+      ],
+      "body_markers": [
+        "This page is reserved"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://www.intercom.com/help/"
+    },
+    {
+      "provider": "netlify",
+      "cname_patterns": [
+        ".netlify.app",
+        ".netlify.com"
+      ],
+      "body_markers": [
+        "Not Found - Request ID"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://github.com/EdOverflow/can-i-take-over-xyz/blob/master/fingerprints.json"
+    },
+    {
+      "provider": "surge",
+      "cname_patterns": [
+        ".surge.sh"
+      ],
+      "body_markers": [
+        "project not found"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://surge.sh/help/adding-a-custom-domain"
+    },
+    {
+      "provider": "cargo",
+      "cname_patterns": [
+        ".cargo.site",
+        ".cargocollective.com"
+      ],
+      "body_markers": [
+        "If you're moving your domain away from Cargo"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://support.2.cargocollective.com/Using-a-Third-Party-Domain"
+    },
+    {
+      "provider": "unbounce",
+      "cname_patterns": [
+        ".unbouncepages.com",
+        ".unbounce.com"
+      ],
+      "body_markers": [
+        "The page you were looking for doesn't exist"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://github.com/EdOverflow/can-i-take-over-xyz/blob/master/fingerprints.json"
+    },
+    {
+      "provider": "readme",
+      "cname_patterns": [
+        ".readme.io",
+        ".readmessl.com"
+      ],
+      "body_markers": [
+        "Project doesnt exist... yet!"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://github.com/EdOverflow/can-i-take-over-xyz/blob/master/fingerprints.json"
+    },
+    {
+      "provider": "statuspage",
+      "cname_patterns": [
+        ".statuspage.io"
+      ],
+      "body_markers": [
+        "Sorry, we couldn't find that page"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://help.statuspage.io/knowledge_base/topics/domain-ownership"
+    },
+    {
+      "provider": "ghost",
+      "cname_patterns": [
+        ".ghost.io"
+      ],
+      "body_markers": [
+        "Site not found"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://github.com/EdOverflow/can-i-take-over-xyz/blob/master/fingerprints.json"
+    },
+    {
+      "provider": "tilda",
+      "cname_patterns": [
+        ".tilda.ws",
+        ".tilda.cc"
+      ],
+      "body_markers": [
+        "Please renew your subscription"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://github.com/EdOverflow/can-i-take-over-xyz/blob/master/fingerprints.json"
+    },
+    {
+      "provider": "vercel",
+      "cname_patterns": [
+        ".vercel-dns.com"
+      ],
+      "body_markers": [
+        "DEPLOYMENT_NOT_FOUND"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "medium",
+      "reference": "https://vercel.com/docs/concepts/projects/domains/add-a-domain"
+    },
+    {
+      "provider": "wordpress_com",
+      "cname_patterns": [
+        ".wordpress.com"
+      ],
+      "body_markers": [
+        "Do you want to register"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://en.support.wordpress.com/custom-domains/"
+    },
+    {
+      "provider": "webflow",
+      "cname_patterns": [
+        ".webflow.io"
+      ],
+      "body_markers": [
+        "The page you are looking for doesn't exist or has been moved."
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "medium",
+      "reference": "https://forum.webflow.com/t/hosting-a-subdomain-on-webflow/59201"
+    },
+    {
+      "provider": "helpjuice",
+      "cname_patterns": [
+        ".helpjuice.com"
+      ],
+      "body_markers": [
+        "We could not find what you're looking for."
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://help.helpjuice.com/en_US/using-your-custom-domain/how-to-set-up-a-custom-domain"
+    },
+    {
+      "provider": "helpscout_docs",
+      "cname_patterns": [
+        ".helpscoutdocs.com"
+      ],
+      "body_markers": [
+        "No settings were found for this company:"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://docs.helpscout.net/article/42-setup-custom-domain"
+    },
+    {
+      "provider": "jetbrains_youtrack",
+      "cname_patterns": [
+        ".youtrack.cloud"
+      ],
+      "body_markers": [
+        "is not a registered InCloud YouTrack"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://www.jetbrains.com/help/youtrack/incloud/Domain-Settings.html"
+    },
+    {
+      "provider": "ngrok",
+      "cname_patterns": [
+        ".ngrok.io"
+      ],
+      "body_markers": [
+        "ngrok.io not found"
+      ],
+      "status_codes": [],
+      "header_markers": [],
+      "confidence": "high",
+      "reference": "https://ngrok.com/docs#http-custom-domains"
+    }
+  ]
+}
