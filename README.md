@@ -28,6 +28,7 @@ Most recon wrappers stop at "here is a list of subdomains." ReconX carries the d
 ### Domain reconnaissance
 
 - **Three-source subdomain enumeration** — Subfinder, Assetfinder, and crt.sh Certificate Transparency logs run concurrently under a bounded worker pool and are merged/deduplicated in Python. One failing source produces a `PARTIAL` result instead of aborting the run.
+- **Concurrent multi-domain scans** — a scope file (`-d file.txt` / `--domain-list`) scans all listed domains in one invocation with whole per-domain pipelines running concurrently (`--jobs`, default 4; `--jobs 1` = sequential), each into its own `output/<domain>/` with identical artifacts.
 - **DNS analysis** — A/AAAA/CNAME resolution with failure classification (`NXDOMAIN`, `SERVFAIL`, `REFUSED`, `TIMEOUT`, `NO_ANSWER`, `OTHER`), apex `NS`/`MX`/`TXT`/`SOA`/`CAA` records, and wildcard DNS detection.
 - **Dangling CNAME detection** — every distinct CNAME target is resolved once, retried after transient failures, and only an `NXDOMAIN` target is treated as potentially dangling.
 - **Subdomain takeover checks** — Subzy fingerprint matching followed by independent, read-only HTTP(S) verification against 20 curated provider fingerprints.
@@ -165,6 +166,9 @@ crt.sh is queried directly over HTTPS; no external binary is needed.
 # Full reconnaissance pipeline
 python -m reconx -d example.com
 
+# Scan every domain in a scope file (one domain per line)
+python -m reconx -d scope.txt
+
 # Standalone web asset and JavaScript discovery
 python -m reconx web https://example.com
 ```
@@ -192,11 +196,13 @@ Recon Summary
 python -m reconx -d <domain> [options]
 ```
 
-The target must be a bare domain name (no scheme, port, or path), for example `example.com`.
+The target must be a bare domain name (no scheme, port, or path), for example `example.com`. Alternatively, `-d` accepts a `.txt` file (or use `--domain-list`/`-dl`): one domain per line, and every domain is scanned in the same run into `output/<domain>/` — whole per-domain pipelines run concurrently (bounded by `--jobs`, default 4 for a list) instead of one domain after another. `--jobs 1` restores sequential one-after-another scanning. Blank lines and `#` comments are ignored, duplicates are dropped, and `https://host/`, `*.host`, and `host:port` entries are normalized to the bare domain; invalid entries are reported and skipped. A missing or empty file is an error.
 
 | Flag | Description |
 | --- | --- |
-| `-d, --domain` | Target domain to scan (**required**) |
+| `-d, --domain` | Target domain to scan, or a `.txt` scope file (one domain per line); all listed domains scan in one run (see `--jobs`). Required unless `--domain-list` is given |
+| `-dl, --domain-list` | Text file with one in-scope domain per line (same format as `-d file.txt`). Mutually exclusive with `-d` |
+| `-j, --jobs` | Concurrent whole-domain scans for a multi-domain list (default: `4` for a list; `1` = sequential). Each worker runs the full pipeline, so external-tool/DNS/HTTP load scales with N — lower `--dns-workers`/`--cert-san-workers` if you raise it |
 | `-o, --output-dir` | Output root directory; the target domain is appended as a subdirectory (default: `output/`) |
 | `--clean` | Remove this target's existing output under the output root before scanning. Paths are validated; other targets are preserved. Off by default. |
 | `--sources` | Comma-separated passive sources: `subfinder`, `assetfinder`, `crtsh` (default: all). Sources run concurrently. |
@@ -228,6 +234,15 @@ Examples:
 ```bash
 # Standard run
 python -m reconx -d example.com
+
+# Scope file: scan every domain listed in scope.txt (concurrently, --jobs 4 by default)
+python -m reconx -d scope.txt
+
+# Same, with 8 domains in flight at once (heavier load), or --jobs 1 for sequential
+python -m reconx -d scope.txt --jobs 8
+
+# Same, with the explicit flag
+python -m reconx --domain-list scope.txt
 
 # Write results under a custom root
 python -m reconx -d example.com -o /tmp/recon

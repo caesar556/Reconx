@@ -194,13 +194,90 @@ def _method_in_call(text: str, match: Any) -> str:
     return "GET"
 
 
+def _brace_opens_object_literal(text: str, index: int) -> bool:
+    """Whether the brace at ``index`` opens an expression object literal.
+
+    Function bodies, class bodies and control blocks also use braces.
+    Treating those as config objects would let a URL string inherit the
+    method of an unrelated call elsewhere in the same block.
+    """
+    cursor = index - 1
+    while cursor >= 0 and text[cursor] in " \t\r\n":
+        cursor -= 1
+    if cursor < 0:
+        return False
+    char = text[cursor]
+    if char in "=([,:?":
+        return True
+    if char == ">":
+        # ``=> {`` opens an arrow-function body, not an object.
+        return not (cursor > 0 and text[cursor - 1] == "=")
+    if char.isalnum() or char in "_$":
+        word_end = cursor + 1
+        while cursor >= 0 and (text[cursor].isalnum() or text[cursor] in "_$"):
+            cursor -= 1
+        word = text[cursor + 1:word_end]
+        # A bare ``{`` after these keywords starts an expression.
+        return word in ("return", "yield", "await", "typeof", "in", "of")
+    return False
+
+
+def _method_in_object(text: str, open_index: int, close_index: int) -> str:
+    """Literal method owned by this object, ignoring nested objects.
+
+    ``_METHOD_CONTEXT`` alone would match a ``method`` key inside a
+    child object, which describes that child -- not the URL field being
+    examined.  Only keys at the object's own depth count.
+    """
+    depth = 0
+    index = open_index + 1
+    while index < close_index:
+        char = text[index]
+        if char in "\"'`":
+            quote = char
+            index += 1
+            while index < close_index:
+                if text[index] == "\\":
+                    index += 2
+                    continue
+                if text[index] == quote:
+                    index += 1
+                    break
+                index += 1
+            continue
+        if text.startswith("//", index):
+            newline = text.find("\n", index, close_index)
+            index = close_index if newline == -1 else newline + 1
+            continue
+        if text.startswith("/*", index):
+            comment_end = text.find("*/", index + 2, close_index)
+            index = close_index if comment_end == -1 else comment_end + 2
+            continue
+        if char in "{[(":
+            depth += 1
+        elif char in "}])":
+            depth -= 1
+        elif depth == 0 and (char.isalpha() or char in "_$"):
+            found = _METHOD_CONTEXT.match(text, index)
+            if found:
+                return found.group(1).upper()
+            while index < close_index and (
+                text[index].isalnum() or text[index] in "_$"
+            ):
+                index += 1
+            continue
+        index += 1
+    return UNKNOWN_METHOD
+
+
 def _method_from_enclosing_object(text: str, position: int) -> str:
     """Literal method declared in the same object literal, if any.
 
     The enclosing braces are found by balancing delimiters, so a method
-    from a previous, already-closed object is never inherited.  A
-    statement separator between the opening brace and the value means
-    the brace is a block/function body, not a config object.
+    from a previous, already-closed object is never inherited.  The
+    nearest brace must also open an object literal: a block/function
+    body is not a config object, so a URL inside it stays UNKNOWN
+    instead of inheriting a nearby ``fetch`` call's method.
     """
     depth = 0
     open_index: int | None = None
@@ -215,7 +292,7 @@ def _method_from_enclosing_object(text: str, position: int) -> str:
                 break
             depth -= 1
         index -= 1
-    if open_index is None:
+    if open_index is None or not _brace_opens_object_literal(text, open_index):
         return UNKNOWN_METHOD
     close_index = _find_matching(text, open_index, "{", "}")
     if close_index is None or not open_index < position < close_index:

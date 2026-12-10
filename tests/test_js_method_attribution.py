@@ -61,6 +61,39 @@ class TestJsMethodAttribution(unittest.TestCase):
         self.assertEqual(by_key["/api/before"]["methods"], ["GET"])
         self.assertEqual(by_key["/api/after"]["methods"], ["PUT"])
 
+    def test_block_scope_string_does_not_inherit_nearby_fetch_method(self):
+        # A function body is not a config object: the plain string must
+        # stay UNKNOWN even when a later call in the same block uses POST.
+        source = """
+        function load() {
+          const plain = "/api/plain"
+          fetch("/api/save", { method: "POST" })
+        }
+        """
+        endpoints = extract_endpoints(source)
+        by_key = {endpoint["key"]: endpoint for endpoint in endpoints}
+
+        plain = by_key["/api/plain"]
+        self.assertEqual(plain["methods"], [])
+        self.assertTrue(
+            all(
+                occurrence["method"] == "UNKNOWN"
+                for occurrence in plain["occurrences"]
+            )
+        )
+        self.assertEqual(by_key["/api/save"]["methods"], ["POST"])
+
+    def test_arrow_function_body_is_not_a_config_object(self):
+        endpoints = extract_endpoints(
+            'const load = () => {\n'
+            '  const plain = "/api/arrow";\n'
+            '  fetch("/api/action", { method: "DELETE" });\n'
+            '};'
+        )
+        by_key = {endpoint["key"]: endpoint for endpoint in endpoints}
+        self.assertEqual(by_key["/api/arrow"]["methods"], [])
+        self.assertEqual(by_key["/api/action"]["methods"], ["DELETE"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,12 @@ HTTPX_DEFAULT_BATCH_SIZE = 100
 HTTPX_DEFAULT_TIMEOUT = 600.0
 CERT_SAN_DEFAULT_WORKERS = 20
 CERT_SAN_DEFAULT_LIMIT = 0  # 0 = no limit (existing behavior)
+# Multi-domain scans (domain list resolving to >1 domain): whole-domain
+# pipelines run concurrently in one invocation instead of one domain
+# after another. Applies only to lists; a single domain always runs
+# once. --jobs 1 restores the sequential behavior.
+DOMAIN_LIST_DEFAULT_JOBS = 4
+DOMAIN_SCAN_MAX_JOBS = 20
 
 # API Mode defaults (reconx api). CLI flags override these.
 API_DEFAULT_MAX_REQUESTS = 100

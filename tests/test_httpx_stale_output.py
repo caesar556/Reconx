@@ -1,6 +1,7 @@
 """HTTPX stale-output invalidation and partial-failure behavior."""
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +21,14 @@ class _FakeProcess:
 
     def communicate(self, input=None, timeout=None):
         return self._stdout, ""
+
+
+class _TimeoutProcess(_FakeProcess):
+    def communicate(self, input=None, timeout=None):
+        raise subprocess.TimeoutExpired(cmd="httpx", timeout=timeout)
+
+    def wait(self, timeout=None):
+        return 0
 
 
 class TestHttpxStaleOutput(unittest.TestCase):
@@ -57,6 +66,68 @@ class TestHttpxStaleOutput(unittest.TestCase):
         self.assertEqual(
             tracker.to_dict()["http_probe"]["status"], "FAILED"
         )
+
+    def test_timed_out_phase_leaves_no_empty_current_artifacts(self):
+        tracker = ModuleExecutionTracker()
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            self._seed_stale(output)
+            with patch(
+                "reconx.modules.http_probe.subprocess.Popen",
+                return_value=_TimeoutProcess(),
+            ), patch("reconx.modules.http_probe.os.killpg"):
+                live = run_httpx(
+                    ["a.example.com"],
+                    output_dir=output,
+                    execution_tracker=tracker,
+                )
+
+            for name in HTTP_ARTIFACTS.values():
+                self.assertFalse((output / name).exists(), name)
+
+        self.assertEqual(live, [])
+        status = tracker.to_dict()["http_probe"]
+        self.assertEqual(status["status"], "FAILED")
+        self.assertIn("timed out", status["error"])
+
+    def test_partial_batch_failure_preserves_successful_results(self):
+        record = {
+            "url": "http://a.example.com",
+            "host": "a.example.com",
+            "scheme": "http",
+            "status_code": 200,
+            "title": "ok",
+            "tech": [],
+        }
+        tracker = ModuleExecutionTracker()
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            with patch(
+                "reconx.modules.http_probe.subprocess.Popen",
+                side_effect=[
+                    _FakeProcess(json.dumps(record) + "\n"),
+                    _TimeoutProcess(),
+                ],
+            ), patch("reconx.modules.http_probe.os.killpg"):
+                live = run_httpx(
+                    ["a.example.com", "b.example.com"],
+                    batch_size=1,
+                    output_dir=output,
+                    execution_tracker=tracker,
+                )
+
+            saved = json.loads(
+                (output / HTTP_ARTIFACTS["httpx"]).read_text()
+            )
+            live_hosts = (output / HTTP_ARTIFACTS["live_hosts"]).read_text()
+
+        self.assertEqual(saved, [record])
+        self.assertIn("http://a.example.com [200]", live_hosts)
+        self.assertNotIn("b.example.com", live_hosts)
+        self.assertEqual(live, ["http://a.example.com [200]"])
+        status = tracker.to_dict()["http_probe"]
+        self.assertEqual(status["status"], "PARTIAL")
+        self.assertIn("timed out", status["error"])
 
     def test_current_results_replace_stale_ones(self):
         record = {

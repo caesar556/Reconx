@@ -333,6 +333,17 @@ def run_httpx(
                     len(live_hosts)
                 )
 
+        # A phase that failed before producing any record leaves its
+        # artifacts absent (they were cleared above): writing empty files
+        # would make a failed run look like a successful empty scan.
+        if batch_failed and not records:
+            if execution_tracker is not None:
+                execution_tracker.fail("http_probe", error=batch_error)
+            logger.warning(
+                "HTTP probing produced no results: %s", batch_error
+            )
+            return []
+
         # Save results
         output_file = (
             Path(output_dir) / HTTP_ARTIFACTS["live_hosts"]
