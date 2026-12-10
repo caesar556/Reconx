@@ -467,12 +467,9 @@ class TestDnsAnalysisIntegration(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             data = self.run_analysis(tmp, fake_fetch=fake_fetch)
-            candidates = json.loads(
-                (Path(tmp) / "takeover_candidates.json").read_text()
-            )
-            summary = json.loads(
-                (Path(tmp) / "dns_summary.json").read_text()
-            )
+            report = json.loads((Path(tmp) / "dns.json").read_text())
+            candidates = report["takeover_candidates"]
+            summary = report["summary"]
 
         self.assertTrue(data["takeover_candidates"][0]["active_takeover"])
         self.assertEqual(
@@ -489,8 +486,8 @@ class TestDnsAnalysisIntegration(unittest.TestCase):
                 tmp, skip_active_takeover=True
             )
             summary = json.loads(
-                (Path(tmp) / "dns_summary.json").read_text()
-            )
+                (Path(tmp) / "dns.json").read_text()
+            )["summary"]
 
         candidate = data["takeover_candidates"][0]
         self.assertFalse(candidate["active_takeover"])

@@ -4,6 +4,7 @@ import logging
 import secrets
 import shutil
 import subprocess
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -15,7 +16,11 @@ from reconx.modules.takeover_verification import (
     skip_verification,
     verify_candidates,
 )
-from reconx.utils.output_manager import DNS_ARTIFACTS, target_section_dir
+from reconx.utils.output_manager import (
+    DNS_ARTIFACTS,
+    LEGACY_DNS_ARTIFACTS,
+    target_section_dir,
+)
 
 if TYPE_CHECKING:
     from reconx.utils.execution_status import ModuleExecutionTracker
@@ -545,11 +550,14 @@ def run_subzy(subdomains, output_dir):
             "error": "NO_TARGETS"
         }
 
-    targets_file = output_dir / DNS_ARTIFACTS["subzy_targets"]
-
-    targets_file.write_text(
-        "\n".join(sorted(set(subdomains))) + "\n"
-    )
+    # Subzy needs a targets file on disk; it is plumbing, not output,
+    # so it lives in a temp file and is deleted when the run ends.
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", suffix=".txt",
+        prefix="reconx-subzy-", delete=False,
+    ) as targets_handle:
+        targets_handle.write("\n".join(sorted(set(subdomains))) + "\n")
+        targets_file = Path(targets_handle.name)
 
     try:
         process = subprocess.run(
@@ -604,6 +612,8 @@ def run_subzy(subdomains, output_dir):
             "results": [],
             "error": str(error)
         }
+    finally:
+        targets_file.unlink(missing_ok=True)
 
 
 def normalize_subzy(raw_output):
@@ -730,6 +740,287 @@ def _write_json(path, data):
     )
 
 
+def _clear_previous_dns_artifacts(output_dir) -> None:
+    """Remove the previous run's DNS reports before regenerating them.
+
+    Covers the current dns.json/dns.md/subzy_raw.txt and the legacy
+    per-topic filenames, so no stale file can pass as current output.
+    """
+    output_dir = Path(output_dir)
+    for name in (
+        *DNS_ARTIFACTS.values(),
+        *LEGACY_DNS_ARTIFACTS,
+    ):
+        (output_dir / name).unlink(missing_ok=True)
+
+
+# Display order for unresolved-host groups in dns.md: the common
+# reasons first, anything unexpected under OTHER.
+_FAILURE_GROUP_ORDER = (
+    "NXDOMAIN", "SERVFAIL", "REFUSED", "TIMEOUT", "NO_ANSWER", "OTHER",
+)
+
+
+def _is_unresolved(record) -> bool:
+    if record.get("status") == "DNS_UNRESOLVED":
+        return True
+    return (
+        record.get("status") is None
+        and record.get("failure_reason") is not None
+    )
+
+
+def build_dns_report(
+    domain,
+    dns_records,
+    apex_records,
+    cname_results,
+    dangling_results,
+    takeover_candidates,
+    summary,
+    subzy_data,
+):
+    """Assemble the single grouped DNS report (dns.json / dns.md).
+
+    Every field written by the former per-topic files is preserved;
+    records are split into resolved/unresolved and sorted by host so
+    both views are scannable without filtering by hand.
+    """
+    by_host = lambda record: str(record.get("subdomain") or "")
+    resolved = sorted(
+        (r for r in dns_records if not _is_unresolved(r)), key=by_host
+    )
+    unresolved = sorted(
+        (r for r in dns_records if _is_unresolved(r)), key=by_host
+    )
+    return {
+        "domain": domain,
+        "summary": summary,
+        "apex_records": apex_records,
+        "resolved": resolved,
+        "unresolved": unresolved,
+        "cname": sorted(
+            cname_results,
+            key=lambda r: (
+                str(r.get("subdomain") or ""),
+                str(r.get("cname_target") or ""),
+            ),
+        ),
+        "dangling": sorted(dangling_results, key=by_host),
+        "takeover_candidates": sorted(
+            takeover_candidates,
+            key=lambda r: str(r.get("subdomain") or ""),
+        ),
+        "subzy": {
+            "status": (subzy_data or {}).get("status"),
+            "error": (subzy_data or {}).get("error"),
+            "findings": (subzy_data or {}).get("results") or [],
+        },
+    }
+
+
+def _md_cell(value) -> str:
+    text = " ".join(str(value if value is not None else "").split())
+    return text.replace("|", "\\|").replace("`", "'")
+
+
+def _md_values(values) -> str:
+    if values is None:
+        return "—"
+    if isinstance(values, (list, tuple)):
+        return ", ".join(_md_cell(v) for v in values) or "—"
+    return _md_cell(values) or "—"
+
+
+def _md_table(headers, rows) -> list:
+    if not rows:
+        return ["_None._", ""]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for row in rows:
+        lines.append(
+            "| " + " | ".join(_md_cell(c) for c in row) + " |"
+        )
+    lines.append("")
+    return lines
+
+
+def _md_section(lines, title) -> None:
+    lines.append(f"## {title}")
+    lines.append("")
+
+
+def render_dns_markdown(report) -> str:
+    """Render the grouped DNS report as a readable Markdown document."""
+    summary = report.get("summary") or {}
+    lines = [f"# DNS Report — {_md_cell(report.get('domain'))}", ""]
+    lines.append("- **Total subdomains:** "
+                 f"{summary.get('total_subdomains', 0)}")
+    lines.append("- **Resolved:** "
+                 f"{summary.get('dns_resolved', 0)} "
+                 f"(rate {summary.get('resolution_rate', 0)}%)")
+    lines.append("- **Unresolved:** "
+                 f"{summary.get('dns_unresolved', 0)}")
+    lines.append("- **CNAME records:** "
+                 f"{summary.get('cname_records', 0)}")
+    lines.append("- **Dangling candidates:** "
+                 f"{summary.get('dangling_candidates', 0)}")
+    lines.append("- **Takeover candidates:** "
+                 f"{summary.get('takeover_candidates', 0)} "
+                 f"(confirmed: {summary.get('confirmed_takeovers', 0)})")
+    reasons = {
+        reason: count
+        for reason, count in (
+            summary.get("failure_reasons") or {}
+        ).items() if count
+    }
+    if reasons:
+        lines.append(
+            "- **Failure reasons:** " + ", ".join(
+                f"{reason} ×{reasons[reason]}" for reason in sorted(reasons)
+            )
+        )
+    if summary.get("wildcard_dns"):
+        lines.append("- **Wildcard DNS detected** — arbitrary subdomains "
+                     "resolve, so resolved counts may be inflated.")
+    lines.append("")
+
+    _md_section(lines, "Apex records")
+    apex = report.get("apex_records") or {}
+    apex_rows = [
+        (record_type, _md_values(apex.get(record_type)))
+        for record_type in ("NS", "MX", "TXT", "SOA", "CAA")
+    ]
+    lines.extend(_md_table(["Record type", "Values"], apex_rows))
+    apex_errors = [
+        error for error in (apex.get("errors") or [])
+        if str(error).upper() != "NO_ANSWER"
+    ]
+    if apex_errors:
+        lines.append(
+            "Apex lookup errors: " + ", ".join(map(_md_cell, apex_errors))
+        )
+        lines.append("")
+
+    _md_section(lines, f"Resolved hosts ({len(report.get('resolved') or [])})")
+    lines.extend(_md_table(
+        ["Host", "A", "AAAA", "CNAME"],
+        [
+            (
+                record.get("subdomain"),
+                _md_values(record.get("A")),
+                _md_values(record.get("AAAA")),
+                _md_values(record.get("CNAME")),
+            )
+            for record in report.get("resolved") or []
+        ],
+    ))
+
+    unresolved = report.get("unresolved") or []
+    _md_section(lines, f"Unresolved hosts ({len(unresolved)})")
+    if not unresolved:
+        lines.append("_None._")
+        lines.append("")
+    groups: dict[str, list] = {}
+    for record in unresolved:
+        reason = str(record.get("failure_reason") or "OTHER").upper()
+        if reason not in _FAILURE_GROUP_ORDER:
+            reason = "OTHER"
+        groups.setdefault(reason, []).append(record)
+    for reason in _FAILURE_GROUP_ORDER:
+        members = groups.get(reason)
+        if not members:
+            continue
+        lines.append(f"### {reason} ({len(members)})")
+        lines.append("")
+        for record in members:
+            lines.append(f"- `{_md_cell(record.get('subdomain'))}`")
+        lines.append("")
+
+    _md_section(lines, f"CNAME records ({len(report.get('cname') or [])})")
+    lines.extend(_md_table(
+        ["Host", "CNAME target", "Target status", "Target A / AAAA",
+         "Dangling?"],
+        [
+            (
+                record.get("subdomain"),
+                record.get("cname_target"),
+                record.get("target_status"),
+                _md_values([
+                    *(record.get("target_A") or []),
+                    *(record.get("target_AAAA") or []),
+                ]),
+                "**yes — NXDOMAIN target**"
+                if record.get("potential_dangling") else "no",
+            )
+            for record in report.get("cname") or []
+        ],
+    ))
+
+    _md_section(
+        lines,
+        f"Dangling candidates ({len(report.get('dangling') or [])})",
+    )
+    lines.extend(_md_table(
+        ["Host", "CNAME target", "Target failure"],
+        [
+            (
+                record.get("subdomain"),
+                record.get("cname_target"),
+                record.get("target_failure_reason"),
+            )
+            for record in report.get("dangling") or []
+        ],
+    ))
+
+    candidates = report.get("takeover_candidates") or []
+    _md_section(lines, f"Takeover candidates ({len(candidates)})")
+    lines.extend(_md_table(
+        ["Host", "Status", "CNAME target", "Sources", "Active takeover",
+         "Verification"],
+        [
+            (
+                candidate.get("subdomain"),
+                candidate.get("status"),
+                candidate.get("cname_target") or "—",
+                ", ".join(candidate.get("sources") or []),
+                "yes" if candidate.get("active_takeover")
+                else "no" if candidate.get("active_takeover") is False
+                else "—",
+                (
+                    (candidate.get("active_takeover_check") or {})
+                    .get("result") or "—"
+                ),
+            )
+            for candidate in candidates
+        ],
+    ))
+
+    subzy = report.get("subzy") or {}
+    _md_section(lines, "Subzy")
+    lines.append(f"- **Status:** {_md_cell(subzy.get('status'))}")
+    if subzy.get("error"):
+        lines.append(f"- **Error:** `{_md_cell(subzy.get('error'))}`")
+    findings = subzy.get("findings") or []
+    lines.append(f"- **Findings:** {len(findings)}")
+    for finding in findings:
+        lines.append(f"- {_md_cell(finding.get('evidence'))}")
+    lines.append("")
+
+    lines.append("---")
+    lines.append("")
+    lines.append(
+        "_Dangling means the CNAME target returns NXDOMAIN only; a "
+        "timeout/SERVFAIL target is a resolver problem, not evidence. "
+        "Full per-host fields (errors, resolver errors) are in "
+        "`dns.json`._"
+    )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def run_dns_analysis(
     domain,
     subdomains,
@@ -761,6 +1052,7 @@ def run_dns_analysis(
         output_dir = Path(output_dir)
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    _clear_previous_dns_artifacts(output_dir)
 
     def update_status(tool, state):
         if status_callback:
@@ -781,11 +1073,7 @@ def run_dns_analysis(
 
     dns_records = _resolve_parallel(targets, dns_workers, dns_timeout)
 
-    _write_json(output_dir / DNS_ARTIFACTS["records"], dns_records)
-
     apex_records = resolve_apex_records(domain, timeout=dns_timeout)
-
-    _write_json(output_dir / DNS_ARTIFACTS["apex_records"], apex_records)
 
     wildcard_dns = detect_wildcard(domain, timeout=dns_timeout)
 
@@ -803,14 +1091,10 @@ def run_dns_analysis(
         dns_records, cache=cache, workers=dns_workers, timeout=dns_timeout
     )
 
-    _write_json(output_dir / DNS_ARTIFACTS["cname_records"], cname_results)
-
     dangling_results = [
         item for item in cname_results
         if item["potential_dangling"]
     ]
-
-    _write_json(output_dir / DNS_ARTIFACTS["dangling"], dangling_results)
 
     # Subzy
     if skip_subzy:
@@ -886,10 +1170,6 @@ def run_dns_analysis(
         if candidate.get("active_takeover")
     )
 
-    _write_json(
-        output_dir / DNS_ARTIFACTS["takeover_candidates"], takeover_candidates
-    )
-
     dns_stats = dns_failure_statistics(dns_records)
 
     apex_records_status = apex_collection_status(apex_records)
@@ -912,7 +1192,22 @@ def run_dns_analysis(
         "apex_records_status": apex_records_status
     }
 
-    _write_json(output_dir / DNS_ARTIFACTS["summary"], summary)
+    # One grouped report replaces the former per-topic JSON files;
+    # dns.json carries every field, dns.md is the readable view.
+    dns_report = build_dns_report(
+        domain,
+        dns_records,
+        apex_records,
+        cname_results,
+        dangling_results,
+        takeover_candidates,
+        summary,
+        subzy_data,
+    )
+    _write_json(output_dir / DNS_ARTIFACTS["report_json"], dns_report)
+    (output_dir / DNS_ARTIFACTS["report_markdown"]).write_text(
+        render_dns_markdown(dns_report), encoding="utf-8"
+    )
 
     logger.info(
         "DNS analysis completed. resolved=%d cname=%d dangling=%d "

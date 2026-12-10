@@ -278,14 +278,14 @@ class TestWriteReports(unittest.TestCase):
 
             json_path = Path(tmp) / "web_report.json"
             md_path = Path(tmp) / "web_report.md"
-            katana_path = Path(tmp) / "katana_report.md"
-            jsluice_path = Path(tmp) / "jsluice_report.md"
-            for path in (json_path, md_path, katana_path, jsluice_path):
+            for path in (json_path, md_path):
                 self.assertTrue(path.is_file(), path)
+            # Katana/jsluice are sections of the main report, not files.
+            self.assertFalse((Path(tmp) / "katana_report.md").exists())
+            self.assertFalse((Path(tmp) / "jsluice_report.md").exists())
             self.assertEqual(
                 written,
-                [str(json_path), str(md_path),
-                 str(katana_path), str(jsluice_path)],
+                [str(json_path), str(md_path)],
             )
             self.assertEqual(report["written_files"], written)
 
@@ -298,12 +298,9 @@ class TestWriteReports(unittest.TestCase):
             self.assertIn("## Generated files", markdown)
             self.assertNotIn(GENERIC_SECRET, markdown)
 
-            katana_report = katana_path.read_text(encoding="utf-8")
-            self.assertIn("# ReconX Katana Report", katana_report)
-            self.assertIn("not used", katana_report)
-            jsluice_report = jsluice_path.read_text(encoding="utf-8")
-            self.assertIn("# ReconX jsluice Report", jsluice_report)
-            self.assertIn("not used", jsluice_report)
+            self.assertIn("## Katana", markdown)
+            self.assertIn("## jsluice", markdown)
+            self.assertIn("not used", markdown)
 
     def test_single_format_and_suffix_paths(self):
         report = build_web_report(**sample_kwargs())
@@ -318,14 +315,10 @@ class TestWriteReports(unittest.TestCase):
 
             md_target = Path(tmp) / "other.md"
             written = write_web_reports(md_target, report, "markdown")
-            self.assertEqual(
-                written,
-                [str(md_target), str(Path(tmp) / "other-katana.md"),
-                 str(Path(tmp) / "other-jsluice.md")],
-            )
+            self.assertEqual(written, [str(md_target)])
             self.assertTrue(md_target.is_file())
-            self.assertTrue((Path(tmp) / "other-katana.md").is_file())
-            self.assertTrue((Path(tmp) / "other-jsluice.md").is_file())
+            self.assertFalse((Path(tmp) / "other-katana.md").exists())
+            self.assertFalse((Path(tmp) / "other-jsluice.md").exists())
             self.assertFalse((Path(tmp) / "other.json").exists())
 
     def test_invalid_format_is_rejected(self):

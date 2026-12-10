@@ -12,8 +12,8 @@ from __future__ import annotations
 from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
 
-MAX_LINKS_PER_ITEM = 40
-MAX_SHARED_ITEMS = 200
+# Link lists and shared-item lists are reported complete: no caps.
+# Deduplication still applies (``_bounded``), nothing is dropped.
 
 
 def _host(url: Optional[str]) -> Optional[str]:
@@ -25,9 +25,9 @@ def _host(url: Optional[str]) -> Optional[str]:
         return None
 
 
-def _bounded(values: Iterable[Any], limit: int = MAX_LINKS_PER_ITEM) -> list:
-    result = list(dict.fromkeys(value for value in values if value))
-    return result[:limit]
+def _bounded(values: Iterable[Any]) -> list:
+    """Deduplicate values, preserving order (no truncation)."""
+    return list(dict.fromkeys(value for value in values if value))
 
 
 def _inline_key(page_url: str, script_id: str) -> str:
@@ -319,7 +319,7 @@ def build_correlation(
             "pages": len(item["pages"]),
         }
         for item in endpoint_records if item["shared"]
-    ][:MAX_SHARED_ITEMS]
+    ]
     shared_routes = [
         {
             "value": item["value"],
@@ -328,7 +328,7 @@ def build_correlation(
             "pages": len(item["pages"]),
         }
         for item in route_records if item["shared"]
-    ][:MAX_SHARED_ITEMS]
+    ]
     shared_indicators = []
     for finding in findings:
         fingerprint = finding.get("fingerprint")
@@ -346,7 +346,7 @@ def build_correlation(
                 "scripts": len(scripts),
                 "pages": len(page_urls),
             })
-    shared_indicators = shared_indicators[:MAX_SHARED_ITEMS]
+    # (shared_indicators kept complete, like the other shared lists)
 
     hosts = sorted({
         host for host in (

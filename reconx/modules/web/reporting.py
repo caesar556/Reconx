@@ -13,11 +13,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from reconx.modules.web.js.secrets import redact_text
-from reconx.modules.web.markdown_report import (
-    render_jsluice_report,
-    render_katana_report,
-    render_markdown,
-)
+from reconx.modules.web.markdown_report import render_markdown
 from reconx.modules.web.urls import redact_url
 
 _SENSITIVE_QUERY = re.compile(
@@ -25,9 +21,9 @@ _SENSITIVE_QUERY = re.compile(
     r"sig|signature|apikey|api_key)=)[^&#\s]+"
 )
 
-MAX_TOOL_URLS = 500
-MAX_TOOL_ENDPOINTS = 300
-MAX_TOOL_FINDINGS = 200
+# Tool records (Katana URLs, jsluice endpoints/findings) are written
+# in full — no caps. The ``*_truncated`` keys below are kept for schema
+# compatibility and are always 0.
 
 
 def _as_int(value: Any) -> int:
@@ -109,13 +105,13 @@ def sanitize_katana(result: dict[str, Any]) -> dict[str, Any]:
     """Sanitize Katana's scope-validated URL records for JSON/Markdown."""
     raw_urls = result.get("urls") or []
     urls: list[dict[str, Any]] = []
-    for item in raw_urls[:MAX_TOOL_URLS]:
+    for item in raw_urls:
         if not isinstance(item, dict):
             continue
         technologies = [
             cleaned for cleaned in (
                 _clean_text(tech, 80)
-                for tech in (item.get("technologies") or [])[:20]
+                for tech in (item.get("technologies") or [])
             ) if cleaned
         ]
         urls.append({
@@ -141,7 +137,7 @@ def sanitize_katana(result: dict[str, Any]) -> dict[str, Any]:
         "malformed_lines": _as_int(result.get("malformed_lines")),
         "url_count": total,
         "urls": urls,
-        "urls_truncated": max(0, total - len(urls)),
+        "urls_truncated": 0,
     }
 
 
@@ -170,19 +166,13 @@ def sanitize_jsluice(result: dict[str, Any]) -> dict[str, Any]:
         "detail": _clean_text(result.get("detail"), 300),
         "stats": clean_stats,
         "endpoints": [
-            sanitize_endpoint(item)
-            for item in raw_endpoints[:MAX_TOOL_ENDPOINTS]
+            sanitize_endpoint(item) for item in raw_endpoints
         ],
-        "endpoints_truncated": max(
-            0, len(raw_endpoints) - MAX_TOOL_ENDPOINTS
-        ),
+        "endpoints_truncated": 0,
         "secret_findings": [
-            sanitize_finding(item)
-            for item in raw_findings[:MAX_TOOL_FINDINGS]
+            sanitize_finding(item) for item in raw_findings
         ],
-        "secrets_truncated": max(
-            0, len(raw_findings) - MAX_TOOL_FINDINGS
-        ),
+        "secrets_truncated": 0,
     }
 
 
@@ -272,39 +262,22 @@ def _report_paths(output: Path, fmt: str) -> dict[str, Path]:
     }
 
 
-def _tool_report_paths(output: Path,
-                       paths: dict[str, Path]) -> dict[str, Path]:
-    """Place tool reports beside the main Markdown report."""
-    if output.suffix.lower() in (".json", ".md"):
-        base = paths["markdown"].with_suffix("")
-        return {
-            "katana": base.with_name(f"{base.name}-katana.md"),
-            "jsluice": base.with_name(f"{base.name}-jsluice.md"),
-        }
-    directory = paths["markdown"].parent
-    return {
-        "katana": directory / "katana_report.md",
-        "jsluice": directory / "jsluice_report.md",
-    }
+# Standalone tool reports from earlier versions; Katana/jsluice results
+# are sections of the main report now, so reruns remove these files.
+_LEGACY_TOOL_REPORTS = ("katana_report.md", "jsluice_report.md")
 
 
 def write_web_reports(output: Path, report: dict[str, Any],
                       fmt: str = "both") -> list[str]:
-    """Write the enabled report formats and record their paths."""
+    """Write the enabled report formats (complete) and record paths."""
     if fmt not in ("json", "markdown", "both"):
         raise ValueError("report_format must be json, markdown or both")
     paths = _report_paths(Path(output), fmt)
-    tool_paths = _tool_report_paths(Path(output), paths)
     enabled = [
         name for name in ("json", "markdown")
         if fmt == "both" or fmt == name
     ]
-    write_tools = "markdown" in enabled
     written = [str(paths[name]) for name in enabled]
-    if write_tools:
-        written.extend([
-            str(tool_paths["katana"]), str(tool_paths["jsluice"]),
-        ])
     report["written_files"] = written
     for name in enabled:
         path = paths[name]
@@ -316,14 +289,8 @@ def write_web_reports(output: Path, report: dict[str, Any],
             )
         else:
             path.write_text(render_markdown(report), encoding="utf-8")
-    if write_tools:
-        for name, renderer in (
-            ("katana", render_katana_report),
-            ("jsluice", render_jsluice_report),
-        ):
-            path = tool_paths[name]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(renderer(report), encoding="utf-8")
+    for legacy in _LEGACY_TOOL_REPORTS:
+        (paths["markdown"].parent / legacy).unlink(missing_ok=True)
     return written
 
 

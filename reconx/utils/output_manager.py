@@ -27,15 +27,23 @@ SUBDOMAIN_ARTIFACTS = {
 }
 
 DNS_ARTIFACTS = {
-    "records": "dns_records.json",
-    "apex_records": "apex_records.json",
-    "cname_records": "cname_records.json",
-    "dangling": "dangling_dns.json",
-    "takeover_candidates": "takeover_candidates.json",
-    "summary": "dns_summary.json",
-    "subzy_targets": "subzy_targets.txt",
+    "report_json": "dns.json",
+    "report_markdown": "dns.md",
     "subzy_raw": "subzy_raw.txt",
 }
+
+# Pre-consolidation DNS filenames. A rerun removes these so a previous
+# run's per-topic JSON files can never sit beside (or be mistaken for)
+# the current dns.json/dns.md report.
+LEGACY_DNS_ARTIFACTS = (
+    "dns_records.json",
+    "apex_records.json",
+    "cname_records.json",
+    "dangling_dns.json",
+    "takeover_candidates.json",
+    "dns_summary.json",
+    "subzy_targets.txt",
+)
 
 HTTP_ARTIFACTS = {
     "live_hosts": "live_hosts.txt",
@@ -49,9 +57,15 @@ HTTP_ARTIFACTS = {
 WEB_ARTIFACTS = {
     "report_json": "web_report.json",
     "report_markdown": "web_report.md",
-    "katana_report": "katana_report.md",
-    "jsluice_report": "jsluice_report.md",
 }
+
+# Katana/jsluice results are sections of web_report.md/.json now; these
+# legacy standalone files are removed on rerun so they cannot be
+# mistaken for current output.
+LEGACY_WEB_ARTIFACTS = (
+    "katana_report.md",
+    "jsluice_report.md",
+)
 
 ROOT_ARTIFACTS = {
     "host_intelligence": "host_intelligence.json",
@@ -75,13 +89,8 @@ ARTIFACT_MANIFEST_LAYOUT: tuple[tuple[str, str | None], ...] = (
     (f"subdomains/{SUBDOMAIN_ARTIFACTS['assetfinder']}", "assetfinder"),
     (f"subdomains/{SUBDOMAIN_ARTIFACTS['crtsh']}", "crtsh"),
     (f"subdomains/{SUBDOMAIN_ARTIFACTS['merged']}", "subdomain_enum"),
-    (f"dns/{DNS_ARTIFACTS['records']}", "dns_analysis"),
-    (f"dns/{DNS_ARTIFACTS['apex_records']}", "dns_analysis"),
-    (f"dns/{DNS_ARTIFACTS['cname_records']}", "dns_analysis"),
-    (f"dns/{DNS_ARTIFACTS['dangling']}", "dns_analysis"),
-    (f"dns/{DNS_ARTIFACTS['takeover_candidates']}", "dns_analysis"),
-    (f"dns/{DNS_ARTIFACTS['summary']}", "dns_analysis"),
-    (f"dns/{DNS_ARTIFACTS['subzy_targets']}", "subzy"),
+    (f"dns/{DNS_ARTIFACTS['report_json']}", "dns_analysis"),
+    (f"dns/{DNS_ARTIFACTS['report_markdown']}", "dns_analysis"),
     (f"dns/{DNS_ARTIFACTS['subzy_raw']}", "subzy"),
     (f"http/{HTTP_ARTIFACTS['live_hosts']}", "http_probe"),
     (f"http/{HTTP_ARTIFACTS['httpx']}", "http_probe"),
@@ -91,8 +100,6 @@ ARTIFACT_MANIFEST_LAYOUT: tuple[tuple[str, str | None], ...] = (
     (f"http/{HTTP_ARTIFACTS['interesting_hosts_json']}", "http_probe"),
     (f"web/{WEB_ARTIFACTS['report_json']}", "web_discovery"),
     (f"web/{WEB_ARTIFACTS['report_markdown']}", "web_discovery"),
-    (f"web/{WEB_ARTIFACTS['katana_report']}", "web_discovery"),
-    (f"web/{WEB_ARTIFACTS['jsluice_report']}", "web_discovery"),
     (ROOT_ARTIFACTS["host_intelligence"], None),
 )
 
@@ -104,11 +111,11 @@ class OutputManager:
 
         <root>/<domain>/
             subdomains/   subfinder.txt, assetfinder.txt, crtsh.txt, all_subdomains.txt
-            dns/          dns_records.json, apex_records.json, ... (dns_analysis)
+            dns/          dns.json + dns.md (one grouped report), subzy_raw.txt
             http/         live_hosts.txt, httpx.json, interesting_hosts.txt,
                           interesting_hosts.json, cert_sans.txt, cert_sans.json
             web/          web_report.json, web_report.md (created only when
-                          web mode is enabled)
+                          web mode is enabled; katana/jsluice are sections)
             host_intelligence.json, run_summary.json
     """
 
@@ -164,7 +171,7 @@ class OutputManager:
 
     def clear_web_artifacts(self) -> None:
         """Remove a previous web run's reports before regenerating them."""
-        for name in WEB_ARTIFACTS.values():
+        for name in (*WEB_ARTIFACTS.values(), *LEGACY_WEB_ARTIFACTS):
             (self.web_dir / name).unlink(missing_ok=True)
 
     def relative_path(self, path) -> str:

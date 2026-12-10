@@ -320,6 +320,9 @@ def _print_summary(
             f"[+] Confirmed takeovers: "
             f"{dns_summary.get('confirmed_takeovers', 0)}"
         )
+        console.print(
+            f"[+] DNS report: {output.dns_dir / 'dns.md'}"
+        )
     elif skip_dns:
         console.print("[+] DNS: skipped")
     console.print(f"[+] Live hosts: {len(live_hosts)}")
@@ -339,7 +342,7 @@ def _print_summary(
                 f"[+] Web secrets (redacted): {stats.get('secrets', 0)} | "
                 f"JS resources: {stats.get('javascript_resources', 0)}"
             )
-            console.print(f"[+] Web report: {output.web_dir}")
+            console.print(f"[+] Web report: {output.web_dir / 'web_report.md'}")
     if interesting_count:
         console.print(f"[+] Interesting hosts: {interesting_count}")
     if dns_summary.get("wildcard_dns"):

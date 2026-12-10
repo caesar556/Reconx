@@ -389,14 +389,15 @@ output/
     │   ├── crtsh.txt
     │   └── all_subdomains.txt        # merged, deduplicated list
     ├── dns/
-    │   ├── dns_records.json          # per-host A/AAAA/CNAME + failure reasons
-    │   ├── apex_records.json         # NS, MX, TXT, SOA, CAA
-    │   ├── cname_records.json        # CNAME chain inspection
-    │   ├── dangling_dns.json         # NXDOMAIN-backed candidates
-    │   ├── takeover_candidates.json  # merged findings + active verification
-    │   ├── dns_summary.json          # resolution/rate/failure statistics
-    │   ├── subzy_targets.txt
-    │   └── subzy_raw.txt
+    │   ├── dns.md                    # readable DNS report: summary, apex,
+    │   │                             #   resolved hosts, unresolved hosts
+    │   │                             #   grouped by failure reason, CNAME/
+    │   │                             #   dangling, takeover candidates, Subzy
+    │   ├── dns.json                  # same data, sectioned + sorted
+    │   │                             #   (summary, apex_records, resolved,
+    │   │                             #   unresolved, cname, dangling,
+    │   │                             #   takeover_candidates, subzy)
+    │   └── subzy_raw.txt             # Subzy evidence lines
     ├── http/
     │   ├── live_hosts.txt
     │   ├── httpx.json
@@ -405,10 +406,9 @@ output/
     │   ├── interesting_hosts.txt
     │   └── interesting_hosts.json    # REVIEW hosts with reasons
     ├── web/                          # present when --web is used
-    │   ├── web_report.json           # full web/JS report
-    │   ├── web_report.md             # human-readable summary
-    │   ├── katana_report.md          # Katana-specific results
-    │   └── jsluice_report.md         # jsluice-specific results
+    │   ├── web_report.json           # full web/JS report (every record)
+    │   └── web_report.md             # complete readable report; Katana and
+    │                                 #   jsluice are sections of it
     ├── host_intelligence.json        # one merged record per hostname
     └── run_summary.json              # totals, timings, per-module status
 ```
@@ -427,6 +427,8 @@ Passing a file path to `--output` writes that exact report file; passing a direc
 
 All JSON artifacts are written with 2-space indentation, including `run_summary.json`.
 
+Start with `dns/dns.md` for DNS (unresolved hosts are grouped by failure reason) and `web/web_report.md` for web discovery — both render **every** record; nothing is truncated to a sample. `dns.json` and `web_report.json` carry the same complete data for tooling. On rerun, the superseded per-topic DNS JSON files and standalone Katana/jsluice Markdown files are removed so they can never be mistaken for current output.
+
 ### Artifact manifest
 
 `run_summary.json` contains an `artifacts` list. Each entry has a path relative to the scan output root and a status:
@@ -440,7 +442,7 @@ All JSON artifacts are written with 2-space indentation, including `run_summary.
 
 HTTP artifacts from a failed HTTPX phase are deleted rather than left behind, so a previous scan's `httpx.json`, `live_hosts.txt` or certificate files can never appear as current results. The `web/` directory is only created when web mode is enabled.
 
-Standalone `python -m reconx web` writes the same report set, by default under `output/<host>/web/`. When Markdown is enabled, `katana_report.md` and `jsluice_report.md` are written beside `web_report.md`, even if a tool was disabled or is not installed, so the tool status for the run is always explicit. With a single-file `--output path/report.md`, the tool reports become `report-katana.md` and `report-jsluice.md`.
+Standalone `python -m reconx web` writes the same reports, by default under `output/<host>/web/`. Katana and jsluice results are full sections of `web_report.md` (and `tools.katana`/`tools.jsluice` in the JSON), including an explicit "not used" status when a tool was disabled or is not installed — there are no separate tool report files. A single-file `--output path/report.md` writes just that file (plus its JSON sibling when `--format both`).
 
 The web report contains:
 
@@ -454,7 +456,7 @@ The web report contains:
 - routes, framework evidence, referenced domains and source maps;
 - redacted secret indicators, public identifiers and other indicators;
 - page → script → endpoint/route/indicator correlation;
-- dedicated Katana and jsluice reports with the tool's own URLs, endpoints, secret indicators, scope-filtering statistics and errors;
+- complete Katana and jsluice sections with the tool's own URLs, endpoints, secret indicators, scope-filtering statistics and errors;
 - errors and limitations, plus the exact files written.
 
 ### Host classification

@@ -320,14 +320,13 @@ class TestWebDiscoveryIntegration(unittest.TestCase):
             # All report files exist and record their own paths.
             json_path = Path(tmp) / "web_report.json"
             md_path = Path(tmp) / "web_report.md"
-            katana_path = Path(tmp) / "katana_report.md"
-            jsluice_path = Path(tmp) / "jsluice_report.md"
-            for path in (json_path, md_path, katana_path, jsluice_path):
+            for path in (json_path, md_path):
                 self.assertTrue(path.is_file(), path)
+            self.assertFalse((Path(tmp) / "katana_report.md").exists())
+            self.assertFalse((Path(tmp) / "jsluice_report.md").exists())
             self.assertEqual(
                 report["written_files"],
-                [str(json_path), str(md_path),
-                 str(katana_path), str(jsluice_path)],
+                [str(json_path), str(md_path)],
             )
             loaded = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(loaded["written_files"], report["written_files"])
@@ -338,15 +337,8 @@ class TestWebDiscoveryIntegration(unittest.TestCase):
             self.assertNotIn(AWS_KEY, markdown)
             self.assertNotIn(GENERIC_SECRET, markdown)
             self.assertNotIn(CONTACT_EMAIL, markdown)
-            for tool_path in (katana_path, jsluice_path):
-                tool_markdown = tool_path.read_text(encoding="utf-8")
-                self.assertNotIn(AWS_KEY, tool_markdown)
-                self.assertNotIn(GENERIC_SECRET, tool_markdown)
-                self.assertNotIn(CONTACT_EMAIL, tool_markdown)
-            self.assertIn("# ReconX Katana Report",
-                          katana_path.read_text(encoding="utf-8"))
-            self.assertIn("# ReconX jsluice Report",
-                          jsluice_path.read_text(encoding="utf-8"))
+            self.assertIn("## Katana", markdown)
+            self.assertIn("## jsluice", markdown)
 
             # Progress events cover every stage and finish cleanly.
             starts = {
@@ -465,15 +457,15 @@ class TestWebDiscoveryIntegration(unittest.TestCase):
                 jsluice_value,
             )
 
-            katana_md = (Path(tmp) / "katana_report.md").read_text()
-            jsluice_md = (Path(tmp) / "jsluice_report.md").read_text()
-            self.assertIn(katana_url, katana_md)
-            self.assertIn(jsluice_value, jsluice_md)
-            self.assertIn("generic_credential", jsluice_md)
+            markdown = (Path(tmp) / "web_report.md").read_text()
+            self.assertIn("## Katana", markdown)
+            self.assertIn("## jsluice", markdown)
+            self.assertIn(katana_url, markdown)
+            self.assertIn(jsluice_value, markdown)
+            self.assertIn("generic_credential", markdown)
             for raw in (raw_secret, "katana-raw-token"):
                 self.assertNotIn(raw, json.dumps(report))
-                self.assertNotIn(raw, katana_md)
-                self.assertNotIn(raw, jsluice_md)
+                self.assertNotIn(raw, markdown)
 
 
 class TestWebCli(unittest.TestCase):

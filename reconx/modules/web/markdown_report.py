@@ -109,7 +109,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         [
             (item.get("value"), item.get("confidence"),
              ", ".join(item.get("tags") or []), item.get("source_url"))
-            for item in interesting[:25]
+            for item in interesting
         ],
     ))
 
@@ -138,7 +138,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                 (item.get("url"), item.get("error"),
                  item.get("content_type"), item.get("detail"),
                  item.get("discovered_from"))
-                for item in failures[:25]
+                for item in failures
             ],
         ))
     lines.append("")
@@ -150,7 +150,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         [
             (item.get("url"), item.get("confidence"),
              ", ".join(item.get("tags") or []), item.get("lastmod"))
-            for item in (analysis.get("interesting") or [])[:25]
+            for item in (analysis.get("interesting") or [])
         ],
     ))
     lines.append("### Path clusters")
@@ -209,7 +209,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         [
             (page.get("url"), page.get("status"), page.get("depth"),
              page.get("scripts"), ", ".join(page.get("frameworks") or []))
-            for page in (crawl.get("pages") or [])[:40]
+            for page in (crawl.get("pages") or [])
         ],
     ))
     csp_hosts = crawl.get("csp_hosts") or []
@@ -221,8 +221,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             ["Host", "Seen on"],
             [
                 (item.get("host"),
-                 ", ".join(item.get("source_urls") or [])[:200])
-                for item in csp_hosts[:25]
+                 ", ".join(item.get("source_urls") or []))
+                for item in csp_hosts
             ],
         ))
 
@@ -265,7 +265,7 @@ def render_markdown(report: dict[str, Any]) -> str:
              endpoint.get("kind"),
              ", ".join(endpoint.get("tags") or []),
              "yes" if endpoint.get("dynamic") else "no")
-            for endpoint in (javascript.get("endpoints") or [])[:60]
+            for endpoint in (javascript.get("endpoints") or [])
         ],
     ))
     lines.append("### Routes")
@@ -276,7 +276,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             (route.get("value"), route.get("route_kind"),
              route.get("confidence"), ", ".join(route.get("tags") or []),
              "yes" if route.get("auth_related") else "no")
-            for route in (javascript.get("routes") or [])[:60]
+            for route in (javascript.get("routes") or [])
         ],
     ))
     lines.append("### Secret indicators (redacted)")
@@ -287,7 +287,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             (item.get("kind"), item.get("type"), item.get("confidence"),
              item.get("value"),
              _sources(item))
-            for item in (javascript.get("secrets") or [])[:40]
+            for item in (javascript.get("secrets") or [])
         ],
     ))
     lines.append("### Other indicators")
@@ -297,7 +297,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         [
             (item.get("kind"), item.get("confidence"), item.get("value"),
              _sources(item))
-            for item in (javascript.get("indicators") or [])[:40]
+            for item in (javascript.get("indicators") or [])
         ],
     ))
     lines.append("### Public identifiers (not treated as credentials)")
@@ -307,7 +307,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         [
             (item.get("kind"), item.get("confidence"), item.get("value"),
              _sources(item))
-            for item in (javascript.get("public_identifiers") or [])[:30]
+            for item in (javascript.get("public_identifiers") or [])
         ],
     ))
     domains = javascript.get("domains") or {}
@@ -316,7 +316,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append("")
         lines.append(", ".join(
             f"`{_md(host)}` ({entry.get('count', 0)})"
-            for host, entry in list(domains.items())[:30]
+            for host, entry in list(domains.items())
         ))
         lines.append("")
 
@@ -337,9 +337,14 @@ def render_markdown(report: dict[str, Any]) -> str:
         [
             (item.get("value"), item.get("confidence"), item.get("scripts"),
              item.get("pages"), ", ".join(item.get("tags") or []))
-            for item in (correlation.get("shared_endpoints") or [])[:40]
+            for item in (correlation.get("shared_endpoints") or [])
         ],
     ))
+
+    _katana_section(lines, report)
+    lines.append("")
+    _jsluice_section(lines, report)
+    lines.append("")
 
     _section(lines, "Modules")
     lines.extend(_table(
@@ -353,7 +358,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     errors = report.get("errors") or []
     _section(lines, "Errors and limitations")
     if errors:
-        for error in errors[:80]:
+        for error in errors:
             lines.append(
                 f"- **{_md(error.get('stage'))}**: {_md(error.get('error'))} - "
                 f"{_md(error.get('detail'))}"
@@ -404,14 +409,12 @@ def _sources(record: dict[str, Any]) -> Any:
     return sources or record.get("source_file")
 
 
-def render_katana_report(report: dict[str, Any]) -> str:
-    """Render the Katana-specific results as a standalone document."""
+def _katana_section(lines: list[str], report: dict[str, Any]) -> None:
+    """Append the complete Katana section to the main report lines."""
     tool = (report.get("tools") or {}).get("katana") or {}
     urls = tool.get("urls") or []
-    lines: list[str] = []
-    _tool_target_header(lines, "ReconX Katana Report", report)
 
-    _section(lines, "Status")
+    _section(lines, "Katana")
     if tool.get("available"):
         lines.append("- Engine: **used**")
     else:
@@ -442,11 +445,12 @@ def render_katana_report(report: dict[str, Any]) -> str:
         lines.append(
             "_Katana was disabled for this run or is not installed, so no "
             "Katana crawl data was produced. Native crawler results are in "
-            "`web_report.md`._"
+            "the Crawl section._"
         )
         lines.append("")
 
-    _section(lines, "Discovered URLs")
+    lines.append("### Discovered URLs")
+    lines.append("")
     lines.extend(_table(
         ["URL", "Status", "Method", "Content-Type", "Source", "Technologies"],
         [
@@ -458,32 +462,33 @@ def render_katana_report(report: dict[str, Any]) -> str:
             for item in urls
         ],
     ))
-    if tool.get("urls_truncated"):
-        lines.append(
-            f"_... {tool.get('urls_truncated')} more URLs omitted._"
-        )
-        lines.append("")
 
-    _section(lines, "Notes")
+    lines.append("### Notes")
+    lines.append("")
     lines.append("- Katana output was re-validated against scope; "
                  "out-of-scope URLs were dropped.")
     lines.append("- Katana is enrichment; the native crawler remains "
                  "canonical for page-to-script mapping.")
     lines.append("- No JavaScript was executed and no form was submitted.")
     lines.append("")
+
+
+def render_katana_report(report: dict[str, Any]) -> str:
+    """Render the Katana results standalone (wrapper around the section)."""
+    lines: list[str] = []
+    _tool_target_header(lines, "ReconX Katana Report", report)
+    _katana_section(lines, report)
     return "\n".join(lines)
 
 
-def render_jsluice_report(report: dict[str, Any]) -> str:
-    """Render the jsluice-specific results as a standalone document."""
+def _jsluice_section(lines: list[str], report: dict[str, Any]) -> None:
+    """Append the complete jsluice section to the main report lines."""
     tool = (report.get("tools") or {}).get("jsluice") or {}
     stats = tool.get("stats") or {}
     endpoints = tool.get("endpoints") or []
     findings = tool.get("secret_findings") or []
-    lines: list[str] = []
-    _tool_target_header(lines, "ReconX jsluice Report", report)
 
-    _section(lines, "Status")
+    _section(lines, "jsluice")
     if tool.get("available"):
         lines.append("- Engine: **used**")
     else:
@@ -518,7 +523,8 @@ def render_jsluice_report(report: dict[str, Any]) -> str:
         )
         lines.append("")
 
-    _section(lines, "Endpoints discovered by jsluice")
+    lines.append("### Endpoints discovered by jsluice")
+    lines.append("")
     lines.extend(_table(
         ["Endpoint", "Methods", "Kind", "Confidence", "Dynamic", "Source"],
         [
@@ -531,13 +537,9 @@ def render_jsluice_report(report: dict[str, Any]) -> str:
             for item in endpoints
         ],
     ))
-    if tool.get("endpoints_truncated"):
-        lines.append(
-            f"_... {tool.get('endpoints_truncated')} more endpoints omitted._"
-        )
-        lines.append("")
 
-    _section(lines, "Secret indicators from jsluice (redacted)")
+    lines.append("### Secret indicators from jsluice (redacted)")
+    lines.append("")
     lines.extend(_table(
         ["Kind", "Type", "Confidence", "Value (redacted)", "Source"],
         [
@@ -549,17 +551,20 @@ def render_jsluice_report(report: dict[str, Any]) -> str:
             for item in findings
         ],
     ))
-    if tool.get("secrets_truncated"):
-        lines.append(
-            f"_... {tool.get('secrets_truncated')} more indicators omitted._"
-        )
-        lines.append("")
 
-    _section(lines, "Notes")
+    lines.append("### Notes")
+    lines.append("")
     lines.append("- Only locally downloaded JavaScript was analyzed.")
     lines.append("- Secret values are redacted and were never validated "
                  "against a provider.")
     lines.append("- Findings are evidence; no exploitation was attempted.")
     lines.append("")
+
+
+def render_jsluice_report(report: dict[str, Any]) -> str:
+    """Render the jsluice results standalone (wrapper around the section)."""
+    lines: list[str] = []
+    _tool_target_header(lines, "ReconX jsluice Report", report)
+    _jsluice_section(lines, report)
     return "\n".join(lines)
 

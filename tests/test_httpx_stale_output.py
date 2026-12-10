@@ -43,7 +43,7 @@ class TestHttpxStaleOutput(unittest.TestCase):
             output.mkdir(parents=True)
             self._seed_stale(output)
             unrelated = (
-                Path(tmp) / "example.com" / "dns" / "dns_summary.json"
+                Path(tmp) / "example.com" / "dns" / "dns.json"
             )
             unrelated.parent.mkdir(parents=True, exist_ok=True)
             unrelated.write_text("{}")

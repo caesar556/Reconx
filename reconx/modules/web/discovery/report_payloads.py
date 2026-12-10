@@ -12,12 +12,9 @@ from reconx.modules.web.findings import dedupe_findings, make_finding
 from reconx.modules.web.sitemaps import summarize_sitemaps
 from reconx.modules.web.urls import redact_url
 
-MAX_REPORT_PAGES = 300
-MAX_REPORT_FAILURES = 200
-MAX_REPORT_SITEMAP_ENTRIES = 1000
-MAX_REPORT_DOMAINS = 200
-MAX_FINDINGS = 2000
-MAX_DISCOVERED_SAMPLE = 50
+# Report payloads are written complete: no record caps here. The
+# ``*_truncated`` keys are kept (always 0) for schema compatibility,
+# except sitemap entries, which still report parser-level truncation.
 
 
 def _safe_url(value: Any) -> Any:
@@ -31,11 +28,10 @@ def _safe_url_list(values: Iterable[Any]) -> list[Any]:
     return [_safe_url(value) for value in values]
 
 
-def _safe_url_records(records: Iterable[Any],
-                      limit: int) -> list[Any]:
-    """Copy records and redact their ``url`` fields."""
+def _safe_url_records(records: Iterable[Any]) -> list[Any]:
+    """Copy records and redact their ``url`` fields (all records)."""
     cleaned = []
-    for record in list(records)[:limit]:
+    for record in records:
         if isinstance(record, dict):
             record = dict(record)
             if "url" in record:
@@ -141,7 +137,7 @@ def collect_findings(
     endpoints: list[dict[str, Any]],
     routes: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], int]:
-    """Combine every finding source, dedupe, and cap the report size."""
+    """Combine every finding source and dedupe (nothing is dropped)."""
     findings: list[dict[str, Any]] = []
     for result in robots_results:
         findings.extend(result.get("findings") or [])
@@ -151,13 +147,12 @@ def collect_findings(
     findings.extend(secret_findings)
     findings.extend(javascript_findings(endpoints, routes))
     findings = dedupe_findings(findings)
-    truncated = max(0, len(findings) - MAX_FINDINGS)
-    return findings[:MAX_FINDINGS], truncated
+    return findings, 0
 
 
 def build_crawl_section(crawl: dict[str, Any]) -> dict[str, Any]:
     pages = []
-    for page in (crawl.get("pages") or [])[:MAX_REPORT_PAGES]:
+    for page in crawl.get("pages") or []:
         pages.append({
             "url": _safe_url(page.get("url")),
             "final_url": _safe_url(page.get("final_url")),
@@ -178,25 +173,16 @@ def build_crawl_section(crawl: dict[str, Any]) -> dict[str, Any]:
     return {
         "engines": crawl.get("engines") or [],
         "pages": pages,
-        "pages_truncated": max(0, len(crawl.get("pages") or [])
-                               - MAX_REPORT_PAGES),
-        "failures": _safe_url_records(
-            crawl.get("failures") or [], MAX_REPORT_FAILURES
-        ),
-        "failures_truncated": max(
-            0, len(crawl.get("failures") or []) - MAX_REPORT_FAILURES
-        ),
-        "skipped": _safe_url_records(
-            crawl.get("skipped") or [], MAX_REPORT_FAILURES
-        ),
+        "pages_truncated": 0,
+        "failures": _safe_url_records(crawl.get("failures") or []),
+        "failures_truncated": 0,
+        "skipped": _safe_url_records(crawl.get("skipped") or []),
         "partial": bool(crawl.get("partial")),
         "native_budget_exhausted": bool(
             (crawl.get("native") or {}).get("budget_exhausted")
         ),
         "discovered_urls": len(discovered),
-        "discovered_sample": _safe_url_list(
-            discovered[:MAX_DISCOVERED_SAMPLE]
-        ),
+        "discovered_sample": _safe_url_list(discovered),
         "csp_hosts": [
             {
                 "host": item.get("host"),
@@ -220,10 +206,9 @@ def build_sitemaps_section(result: dict[str, Any]) -> dict[str, Any]:
     analysis_out = {
         key: value for key, value in analysis.items() if key != "entries"
     }
-    analysis_out["entries"] = entries[:MAX_REPORT_SITEMAP_ENTRIES]
+    analysis_out["entries"] = entries
     analysis_out["entries_truncated"] = bool(
         analysis.get("entries_truncated")
-        or len(entries) > MAX_REPORT_SITEMAP_ENTRIES
     )
     return {
         "files": result.get("files") or [],
@@ -272,25 +257,23 @@ def build_javascript_section(
             "truncated": bool(resource.get("truncated")),
             "error": resource.get("error"),
         })
-    sample = list(domains.items())[:MAX_REPORT_DOMAINS]
+    sample = list(domains.items())
     return {
         "stats": collection.get("stats") or {},
         "resources": resources,
-        "skipped": _safe_url_records(
-            collection.get("skipped") or [], MAX_REPORT_FAILURES
-        ),
+        "skipped": _safe_url_records(collection.get("skipped") or []),
         "endpoints": endpoints,
         "routes": routes,
         "frameworks": frameworks,
         "domains": dict(sample),
-        "domains_truncated": max(0, len(domains) - len(sample)),
+        "domains_truncated": 0,
         "source_maps": [
             {
                 "reference": _safe_url(item.get("reference")),
                 "url": _safe_url(item.get("url")),
                 "source_url": _safe_url(item.get("source_url")),
             }
-            for item in source_maps[:200]
+            for item in source_maps
         ],
         "secrets": secrets,
         "public_identifiers": public_identifiers,
